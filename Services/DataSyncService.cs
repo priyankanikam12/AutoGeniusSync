@@ -873,7 +873,9 @@ public partial class DataSyncService
         if (!NightlyReloadRunner.IsFyMode(_config["Sync:Mode"]))
             return (TodayIst(), null, "Historical");
         var yesterday = DateOnly.FromDateTime(TodayIst()).AddDays(-1);
-        var lastDayPrevFy = FinancialYearStart(yesterday).AddDays(-1).ToDateTime(TimeOnly.MinValue);
+        // Everything before the nightly delete + reload range (previous FYs, and with FyRefresh:RecentMonths also the
+        // older months of the current FY) is kept current by upsert only — never deleted.
+        var lastDayPrevFy = RefreshRangeStart(yesterday).AddDays(-1).ToDateTime(TimeOnly.MinValue);
         var days = _config.GetValue("PreviousYears:RecheckAfterDays", 30);
         return (lastDayPrevFy, days > 0 ? DateTime.UtcNow.AddDays(-days) : null, "PreviousYears");
     }

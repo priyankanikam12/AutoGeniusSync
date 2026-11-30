@@ -118,7 +118,14 @@ public partial class DataSyncService
                 ct.ThrowIfCancellationRequested();
                 if (opt.DeadlineUtc.HasValue && DateTime.UtcNow >= opt.DeadlineUtc.Value)
                 {
-                    stopReason = "time slice ended (yielding to the scheduled nightly sync); remaining periods resume on the next run";
+                    stopReason = "time slice ended (ERP window end / scheduled nightly sync); remaining periods resume on the next run";
+                    break;
+                }
+                // ERP calls are allowed only inside Sync:ErpWindowsIst — stop cleanly (no attempt is used up).
+                var windowEnd = ErpWindow.CurrentWindowEndUtc(_config, DateTime.UtcNow);
+                if (windowEnd == null || DateTime.UtcNow >= windowEnd.Value - ErpWindow.StopBeforeEnd)
+                {
+                    stopReason = $"outside the ERP windows ({ErpWindow.Describe(_config)}); remaining periods resume in the next window";
                     break;
                 }
 
@@ -153,6 +160,13 @@ public partial class DataSyncService
                         if (coolDowns >= maxCoolDowns)
                         {
                             stopReason = $"ERP unavailable (HTTP 5xx) {consecutiveUnavailable} times in a row after {coolDowns} cool-down(s) — stopped; resumes automatically on the next run";
+                            break;
+                        }
+                        var wEnd = ErpWindow.CurrentWindowEndUtc(_config, DateTime.UtcNow);
+                        if (wEnd == null || DateTime.UtcNow + coolDown >= wEnd.Value
+                            || (opt.DeadlineUtc.HasValue && DateTime.UtcNow + coolDown >= opt.DeadlineUtc.Value))
+                        {
+                            stopReason = "ERP unavailable and no time left in this ERP window / slice — resumes on the next run";
                             break;
                         }
                         coolDowns++;

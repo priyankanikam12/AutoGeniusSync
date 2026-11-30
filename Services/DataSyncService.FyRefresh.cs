@@ -43,6 +43,20 @@ public partial class DataSyncService
     internal static DateOnly FinancialYearStart(DateOnly d)
         => d.Month >= 4 ? new DateOnly(d.Year, 4, 1) : new DateOnly(d.Year - 1, 4, 1);
 
+    // FyRefresh:RecentMonths (0 = whole current FY). With N > 0 the nightly delete + reload covers only the last
+    // N calendar months up to yesterday (never before 1 April of the current FY) — needed because the ERP allows
+    // calls only in short windows (Sync:ErpWindowsIst). Older months are kept current by the upsert-only
+    // previous-periods sync (never deleted). Example N = 2, run on 15.12.2026 → 01.11.2026 … 14.12.2026.
+    internal int RecentMonths => Math.Max(0, _config.GetValue("FyRefresh:RecentMonths", 0));
+
+    internal DateOnly RefreshRangeStart(DateOnly yesterday)
+    {
+        var fy = FinancialYearStart(yesterday);
+        if (RecentMonths <= 0) return fy;
+        var start = new DateOnly(yesterday.Year, yesterday.Month, 1).AddMonths(-(RecentMonths - 1));
+        return start < fy ? fy : start;
+    }
+
     // Date column that decides "this row belongs to the current FY". Must be the date the ERP report filters
     // on; a mismatch is detected before any delete (see CHECK above). Override: FyRefresh:DateColumns:<Api>.
     private string FyDateProperty(string api) => _config[$"FyRefresh:DateColumns:{api}"] ?? api switch
@@ -93,7 +107,9 @@ public partial class DataSyncService
     }
 
     // ── entry point (called through NightlyReloadRunner, under the single-sync lock) ──
-    public async Task<SyncResult> RunFyRefreshAsync(CancellationToken ct)
+    // erpDeadlineUtc: no new ERP unit is started after this time (end of the ERP window). Units still missing
+    // are fetched in the next window; tables whose units are all fetched are replaced right away (DB only).
+    public async Task<SyncResult> RunFyRefreshAsync(CancellationToken ct, DateTime? erpDeadlineUtc = null)
     {
         var overall = new SyncResult { SyncType = "FyRefresh" };
         var problems = new List<string>();
@@ -132,7 +148,7 @@ public partial class DataSyncService
             {
                 ct.ThrowIfCancellationRequested();
                 await Progress($"fetching {api} {state.FyStart:dd.MM.yyyy}–{state.ToDate:dd.MM.yyyy} into staging");
-                var r = await FetchFyUnitsAsync(api, tables[api], state, ct);
+                var r = await FetchFyUnitsAsync(api, tables[api], state, ct, erpDeadlineUtc);
                 overall.RecordsFetched += r.Fetched;
                 if (r.StopReason != null) { problems.Add($"{api}: {r.StopReason}"); if (r.Fatal) break; }
             }
@@ -156,7 +172,7 @@ public partial class DataSyncService
                 var partial = false;
                 if (notDone > 0)
                 {
-                    var partialAfterHours = _config.GetValue("FyRefresh:PartialSwapAfterHours", 20.0);
+                    var partialAfterHours = _config.GetValue("FyRefresh:PartialSwapAfterHours", RecentMonths > 0 ? 10.0 : 20.0);
                     var maxFailedRatio    = _config.GetValue("FyRefresh:MaxFailedUnitRatio", 0.02);
                     var age = DateTime.UtcNow - state.StartedAt;
                     if (partialAfterHours > 0 && age >= TimeSpan.FromHours(partialAfterHours)
@@ -245,7 +261,11 @@ public partial class DataSyncService
 
         // Unfinished run (e.g. stopped by an IIS recycle, or still busy from last night): continue it with its
         // own date range — its staging data and completed units are kept. Failed units get fresh attempts.
-        if (last != null && last.Status == "Fetching" && DateTime.UtcNow - last.StartedAt < abandonAfter)
+        // Recent-months mode (one run fits in one ERP window): an unfinished run of an EARLIER day is replaced by
+        // today's run (new range up to yesterday) instead of being resumed with its old end date.
+        var restartDaily = RecentMonths > 0 && _config.GetValue("FyRefresh:RestartDaily", true);
+        if (last != null && last.Status == "Fetching" && DateTime.UtcNow - last.StartedAt < abandonAfter
+            && !(restartDaily && last.RunDate < today))
         {
             await progress($"resuming run of {last.RunDate:dd.MM.yyyy} (FY {last.FyStart:dd.MM.yyyy}–{last.ToDate:dd.MM.yyyy})");
             foreach (var api in FyApiOrder) await FixStageShapeAsync(db, GetFyTable(db, api), ct);
@@ -264,7 +284,7 @@ public partial class DataSyncService
 
         var state = new DmsFyRefreshState
         {
-            RunDate = today, FyStart = FinancialYearStart(yesterday), ToDate = yesterday,
+            RunDate = today, FyStart = RefreshRangeStart(yesterday), ToDate = yesterday,
             Status = "Fetching", StartedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow
         };
         db.DmsFyRefreshStates.Add(state);
@@ -359,8 +379,10 @@ IF LEN(@sql) > 0 EXEC sp_executesql @sql;";
     private sealed record FyFetchResult(int Fetched, string? StopReason, bool Fatal);
 
     // Fetch all pending units of one table into staging. Two passes: failed units get one more try at the end.
-    private async Task<FyFetchResult> FetchFyUnitsAsync(string api, FyTableInfo table, DmsFyRefreshState state, CancellationToken ct)
+    private async Task<FyFetchResult> FetchFyUnitsAsync(string api, FyTableInfo table, DmsFyRefreshState state, CancellationToken ct,
+                                                       DateTime? erpDeadlineUtc = null)
     {
+        const string windowEnded = "ERP window ended — remaining units continue in the next ERP window";
         var maxAttempts      = Math.Max(1, _config.GetValue("HistoricalSync:MaxAttemptsPerPeriod", 5));
         var unavailableLimit = Math.Max(1, _config.GetValue("HistoricalSync:ErpUnavailableConsecutiveLimit", 3));
         var coolDown         = TimeSpan.FromMinutes(Math.Max(1, _config.GetValue("HistoricalSync:ErpCoolDownMinutes", 10)));
@@ -385,6 +407,10 @@ IF LEN(@sql) > 0 EXEC sp_executesql @sql;";
             foreach (var cp in work)
             {
                 ct.ThrowIfCancellationRequested();
+                var wEnd = ErpWindow.CurrentWindowEndUtc(_config, DateTime.UtcNow);
+                if ((erpDeadlineUtc.HasValue && DateTime.UtcNow >= erpDeadlineUtc.Value)
+                    || wEnd == null || DateTime.UtcNow >= wEnd.Value - ErpWindow.StopBeforeEnd)
+                    return new FyFetchResult(fetched, windowEnded, true);
                 var r = await ProcessFyUnitAsync(api, table, cp, ct);
                 fetched += r.Fetched;
                 if (r.Error == null) consecutive = 0;
@@ -395,6 +421,8 @@ IF LEN(@sql) > 0 EXEC sp_executesql @sql;";
                     {
                         if (coolDowns >= maxCoolDowns)
                             return new FyFetchResult(fetched, "ERP unavailable repeatedly — fetching stopped, resumes on the next attempt", true);
+                        if (erpDeadlineUtc.HasValue && DateTime.UtcNow + coolDown >= erpDeadlineUtc.Value)
+                            return new FyFetchResult(fetched, "ERP unavailable — no time left in this ERP window, continues in the next one", true);
                         coolDowns++;
                         _logger.LogWarning("FY refresh — ERP unavailable {n}x in a row; pausing {m} min.", consecutive, coolDown.TotalMinutes);
                         await Task.Delay(coolDown, ct);

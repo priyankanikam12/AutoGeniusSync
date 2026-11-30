@@ -64,8 +64,21 @@ public class NightlyReloadRunner
             .AnyAsync(x => x.RunDate == today && x.Status == "Completed", ct);
     }
 
-    public Task<bool> RunFyRefreshAsync(string trigger, CancellationToken ct)
-        => RunLockedAsync(trigger, "FyRefresh", ct, svc => svc.RunFyRefreshAsync(ct));
+    // erpDeadlineUtc: stop starting new ERP calls at this time (end of the ERP window). null = the end of the
+    // currently open ERP window (Sync:ErpWindowsIst), or no limit when no windows are configured.
+    public Task<bool> RunFyRefreshAsync(string trigger, CancellationToken ct, DateTime? erpDeadlineUtc = null)
+    {
+        erpDeadlineUtc ??= WindowDeadlineUtc();
+        return RunLockedAsync(trigger, "FyRefresh", ct, svc => svc.RunFyRefreshAsync(ct, erpDeadlineUtc));
+    }
+
+    // End of the open ERP window minus a safety margin; null when no windows are configured.
+    public DateTime? WindowDeadlineUtc()
+    {
+        if (!ErpWindow.IsRestricted(_config)) return null;
+        var end = ErpWindow.CurrentWindowEndUtc(_config, DateTime.UtcNow);
+        return end.HasValue ? end.Value - ErpWindow.StopBeforeEnd : DateTime.UtcNow;   // closed → stops at once
+    }
 
     // FY mode: run when today's refresh is not completed and the scheduled time has passed, or when an
     // unfinished run exists (stopped by an IIS recycle / still running from last night) — at any hour.
@@ -88,15 +101,26 @@ public class NightlyReloadRunner
             return new CatchUpDecision(false, "an FY refresh started in the last 30 min (maybe another process)");
 
         var unfinished = last != null && last.Status == "Fetching";
-        if (!unfinished && nowIst.TimeOfDay < dailyTimeIst)
+        if (ErpWindow.IsRestricted(_config))
+        {
+            // ERP calls are allowed only inside the windows: start (or resume) only while a window is open and
+            // at least 10 minutes of it remain. Daily time is not used in this mode.
+            var end = ErpWindow.CurrentWindowEndUtc(_config, nowUtc);
+            if (end == null)
+                return new CatchUpDecision(false, $"outside the ERP windows ({ErpWindow.Describe(_config)})");
+            if (end.Value - nowUtc < TimeSpan.FromMinutes(10))
+                return new CatchUpDecision(false, "less than 10 min left in this ERP window");
+        }
+        else if (!unfinished && nowIst.TimeOfDay < dailyTimeIst)
             return new CatchUpDecision(false, "scheduled time not reached yet");
         // FY runs resume from staging (only missing/failed units are fetched again), so they get their own,
-        // higher cap: FyRefresh:MaxAttemptsPerDay (default 6).
-        var fyCap = Math.Max(1, _config.GetValue("FyRefresh:MaxAttemptsPerDay", 6));
+        // higher cap: FyRefresh:MaxAttemptsPerDay (default 12), at least FyRefresh:MinMinutesBetweenAttempts (default 30) apart.
+        var fyCap = Math.Max(1, _config.GetValue("FyRefresh:MaxAttemptsPerDay", 12));
         if (logs.Count >= fyCap)
             return new CatchUpDecision(false, $"daily attempt cap reached ({logs.Count}/{fyCap}, FyRefresh:MaxAttemptsPerDay)");
-        if (logs.Count > 0 && logs.Max(l => l.StartedAt) > nowUtc.AddMinutes(-15))
-            return new CatchUpDecision(false, "last attempt started less than 15 min ago");
+        var gapMin = Math.Max(15, _config.GetValue("FyRefresh:MinMinutesBetweenAttempts", 30));
+        if (logs.Count > 0 && logs.Max(l => l.StartedAt) > nowUtc.AddMinutes(-gapMin))
+            return new CatchUpDecision(false, $"last attempt started less than {gapMin} min ago");
 
         return new CatchUpDecision(true, unfinished ? "an unfinished FY refresh exists — resuming" : "today's FY refresh not done yet", Fy: true);
     }
@@ -124,6 +148,8 @@ public class NightlyReloadRunner
     {
         if (IsRunning)
             return new CatchUpDecision(false, "a reload is running in this process");
+        if (!ConfiguredFy && ErpWindow.IsRestricted(_config) && !ErpWindow.IsOpen(_config, DateTime.UtcNow))
+            return new CatchUpDecision(false, $"outside the ERP windows ({ErpWindow.Describe(_config)})");
         if (ConfiguredFy)
             return await CheckFyCatchUpAsync(nowIst, dailyTimeIst, maxAttemptsPerDay, ct);
 

@@ -120,6 +120,24 @@ public class ErpApiService
     private static bool IsOutOfMemoryText(string? description)
         => description != null && description.Contains("OutOfMemory", StringComparison.OrdinalIgnoreCase);
 
+    // Hard gate: Cogxim allows ERP calls only inside Sync:ErpWindowsIst (e.g. 07:00-08:00 and 19:00-20:00 IST).
+    // Outside a window nothing is sent; callers see an "ERP unavailable" error and resume in the next window.
+    private void EnsureErpWindowOpen(string what)
+    {
+        if (!ErpWindow.IsOpen(_config, DateTime.UtcNow))
+            throw new ErpUnavailableException(0,
+                $"ERP call not sent — outside the allowed ERP windows ({ErpWindow.Describe(_config)}): {what}");
+    }
+
+    // The ERP's sign-in page (served with HTTP 200 when the token is no longer accepted).
+    private static bool LooksLikeLoginPage(string body)
+    {
+        var m = System.Text.RegularExpressions.Regex.Match(body, @"<title>(.*?)</title>",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Singleline);
+        var title = (m.Success ? m.Groups[1].Value : "").Trim().ToLowerInvariant();
+        return title.Contains("log in") || title.Contains("login") || title.Contains("sign in") || title.Contains("signin");
+    }
+
     private static bool LooksLikeHtml(string body)
     {
         var t = body.AsSpan().TrimStart();
@@ -166,6 +184,7 @@ public class ErpApiService
     // IIS 503 / HTML error page into a clear ErpUnavailableException instead of returning HTML as "JSON".
     private async Task<string> SendRawPostAsync(string url, object req, string token, CancellationToken ct = default)
     {
+        EnsureErpWindowOpen(url);
         await _erpCallThrottle.WaitAsync(ct);
         try
         {
@@ -227,6 +246,7 @@ public class ErpApiService
     private async Task<string> RefreshTokenAsync(AppDbContext db)
     {
         var loginUrl = _baseUrl + _config["AutoGeniusERP:LoginUrl"];
+        EnsureErpWindowOpen(loginUrl);
         var req = new LoginRequest
         {
             Username = _config["AutoGeniusERP:Username"]!,
@@ -278,6 +298,7 @@ public class ErpApiService
 
     public async Task<List<DealerValue>> FetchDealersByPinAsync(string pinCode, string token)
     {
+        EnsureErpWindowOpen("booking/pin");
         await Task.Delay(_delayMs);
         var vendorId = _config.GetValue<int>("AutoGeniusERP:VendorId", 14);
         var url = $"{_baseUrl}/V1/booking/pin?code={pinCode}&Ver=1.0&vendorid={vendorId}";
@@ -576,6 +597,7 @@ public class ErpApiService
     public async Task<List<CallCentreDealerValue>> FetchCallCentreDealersByPinAsync(
         string pinCode, string token)
     {
+        EnsureErpWindowOpen("callcenter/pin");
         await Task.Delay(_delayMs);
         var vendorId = _config.GetValue<int>("AutoGeniusERP:VendorId", 14);
         var url = $"{_baseUrl}/V1/callcenter/pin?code={pinCode}&Ver=1.0&vendorid={vendorId}";
@@ -626,6 +648,7 @@ public class ErpApiService
     public async Task<ErpProbeResult> ProbeReportAsync(
         string report, string dealerCode, DateTime from, DateTime to, string token)
     {
+        EnsureErpWindowOpen("probe " + report);
         var vendorId = _config.GetValue<int>("AutoGeniusERP:VendorId", 14);
         var f = from.ToString("dd-MM-yyyy");
         var t = to.ToString("dd-MM-yyyy");
@@ -740,6 +763,7 @@ public class ErpApiService
             for (int attempt = 1; attempt <= maxRetries; attempt++)
             {
                 ct.ThrowIfCancellationRequested();
+                EnsureErpWindowOpen(url);   // also before every retry: a back-off must not end up outside the window
                 try
                 {
                     using var http    = _httpFactory.CreateClient("ErpApi");
@@ -790,6 +814,31 @@ public class ErpApiService
                     }
 
                     var body = StripBomAndDecode(await ReadBodyLimitedAsync(resp, cts.Token));
+
+                    // HTTP 200 with the ERP's LOGIN page = our token was rejected (session expired / replaced by
+                    // another login), not an outage. Log in again once and repeat the call with the new token.
+                    if (LooksLikeHtml(body) && LooksLikeLoginPage(body))
+                    {
+                        // Re-login at most once per call and at most once every 2 minutes overall (no login storm
+                        // when the ERP keeps answering with its login page for another reason).
+                        if (!tokenRefreshed && DateTime.UtcNow - _lastForcedRefreshUtc > TimeSpan.FromMinutes(2))
+                        {
+                            tokenRefreshed = true;
+                            _lastForcedRefreshUtc = DateTime.UtcNow;
+                            _logger.LogWarning("Attempt {attempt}/{max}: {url} returned the ERP login page — token rejected. " +
+                                               "Logging in again and retrying.", attempt, maxRetries, url);
+                            token = await ForceRefreshTokenAsync();
+                            attempt--;
+                            continue;
+                        }
+                        // Still the login page with a fresh token = ERP-side problem on this report: treated like an
+                        // outage (back-off, cool-down, retried later), never as data and never as "no rows".
+                        lastException = new ErpUnavailableException(status,
+                            "ERP returned its LOGIN page although a fresh token was used — ERP-side session/report problem");
+                        _logger.LogWarning("Attempt {attempt}/{max}: {url} still returns the ERP login page after re-login.", attempt, maxRetries, url);
+                        if (attempt < maxRetries) { await Task.Delay(TimeSpan.FromSeconds(attempt * 30), ct); continue; }
+                        break;
+                    }
 
                     // HTTP 200 with an HTML page (proxy / IIS error page) is an outage, not data.
                     if (LooksLikeHtml(body))

@@ -42,7 +42,8 @@ public class SyncHostedService : BackgroundService
     private static readonly TimeSpan HeartbeatEvery = TimeSpan.FromHours(1);
 
     // How often the database check runs, and the first check after start-up (lets the host settle).
-    private static readonly TimeSpan CheckEvery     = TimeSpan.FromMinutes(5);
+    // 1 min: the ERP windows (Sync:ErpWindowsIst) are only 60 min long — start promptly when one opens.
+    private static readonly TimeSpan CheckEvery     = TimeSpan.FromMinutes(1);
     private static readonly TimeSpan FirstCheckWait = TimeSpan.FromSeconds(20);
 
     private DateTime _lastHeartbeatUtc = DateTime.MinValue;
@@ -75,6 +76,11 @@ public class SyncHostedService : BackgroundService
         if (!_config.GetValue("HistoricalSync:Enabled", true) || _runner.IsRunning)
             return;
 
+        // ERP windows (Sync:ErpWindowsIst): previous-period work only inside an open window, stopping before its end.
+        var windowEnd = ErpWindow.CurrentWindowEndUtc(_config, DateTime.UtcNow);
+        if (windowEnd == null)
+            return;
+
         // FY mode: previous-year update starts only AFTER today's current-FY delete + reload has completed.
         if (_runner.ConfiguredFy && !await _runner.IsTodaysFyRefreshCompletedAsync(nowIst, ct))
             return;
@@ -88,11 +94,13 @@ public class SyncHostedService : BackgroundService
         if (!pending) return;
 
         // Stop 5 minutes before the nightly start so the nightly sync gets the ERP and the lock on time.
-        var deadline = NextNightlyUtc(nowIst, dailyTimeIst).AddMinutes(-5);
+        var deadline = ErpWindow.IsRestricted(_config)
+            ? windowEnd.Value - ErpWindow.StopBeforeEnd
+            : NextNightlyUtc(nowIst, dailyTimeIst).AddMinutes(-5);
         var sliceHours = _config.GetValue("HistoricalSync:MaxSliceHours", 0.0);
         if (sliceHours > 0 && DateTime.UtcNow.AddHours(sliceHours) < deadline)
             deadline = DateTime.UtcNow.AddHours(sliceHours);
-        if (deadline <= DateTime.UtcNow.AddMinutes(1))
+        if (deadline <= DateTime.UtcNow.AddMinutes(3))
             return;
 
         _logger.LogInformation("Historical checkpoint sync: pending periods found — resuming until {until} IST.",
@@ -127,7 +135,8 @@ public class SyncHostedService : BackgroundService
         var startIst = DateTime.UtcNow.Add(IstOffset);
         _logger.LogInformation(
             "SyncHostedService starting at {now} IST — daily sync at {time} IST, Mode={mode} (Window = last {months} months upsert, no truncate; Full = truncate + reload from SyncSettings:HistoricalStartDate). " +
-            "RunOnStartup={startup}, CatchUp={catchUp}, MaxAttemptsPerDay={max}.",
+            "RunOnStartup={startup}, CatchUp={catchUp}, MaxAttemptsPerDay={max}. ERP windows: " + ErpWindow.Describe(_config) +
+            "; FY delete+reload range: " + (_config.GetValue("FyRefresh:RecentMonths", 0) > 0 ? $"last {_config.GetValue("FyRefresh:RecentMonths", 0)} month(s)" : "whole current FY") + ".",
             startIst.ToString("dd.MM.yyyy HH:mm:ss"),
             dailyTimeIst.ToString(@"hh\:mm"),
             NightlyReloadRunner.IsFyMode(_config["Sync:Mode"]) ? "FyRefresh" : NightlyReloadRunner.IsFullMode(_config["Sync:Mode"]) ? "Full" : "Window",
