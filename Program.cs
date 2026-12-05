@@ -48,9 +48,16 @@ var erpTimeout = builder.Configuration.GetValue<int>(
     120
 );
 
+// One shared cookie container for all ERP calls (DJR needs the ASP.NET_SessionId session cookie).
+AutoGeniusSync.Services.ErpCookies.Seed(builder.Configuration);
 builder.Services.AddHttpClient("ErpApi", client =>
 {
     client.Timeout = TimeSpan.FromSeconds(erpTimeout + 10);
+})
+.ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
+{
+    UseCookies = true,
+    CookieContainer = AutoGeniusSync.Services.ErpCookies.Container
 });
 
 // ─────────────────────────────────────────────────────────────
@@ -62,6 +69,7 @@ builder.Services.AddHttpClient("ErpApi", client =>
 // ─────────────────────────────────────────────────────────────
 builder.Services.AddScoped<DataSyncService>();
 builder.Services.AddSingleton<ErpApiService>();
+builder.Services.AddSingleton<SyncAudit>();   // DMS_SyncAuditLog (never breaks the sync)
 
 // ─────────────────────────────────────────────────────────────
 // BACKGROUND SERVICE

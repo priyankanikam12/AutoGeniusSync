@@ -130,6 +130,11 @@ public partial class DataSyncService
                 }
 
                 var r = await ProcessCheckpointAsync(api, cp, toDate, perDealer, ct);
+                if (r.WindowClosed)
+                {
+                    stopReason = "ERP time window closed — remaining periods resume in the next ERP window";
+                    break;
+                }
                 done++;
                 total.RecordsFetched  += r.Fetched;
                 total.RecordsInserted += r.Inserted;
@@ -390,7 +395,7 @@ public partial class DataSyncService
     }
 
     private sealed record PeriodResult(int Fetched, int Inserted, int Updated, int Unchanged, int Skipped,
-                                       string? Error, bool AuthError = false, bool ErpUnavailable = false);
+                                       string? Error, bool AuthError = false, bool ErpUnavailable = false, bool WindowClosed = false);
 
     private async Task<PeriodResult> ProcessCheckpointAsync(string api, DmsSyncCheckpoint cp, DateOnly today, bool perDealer, CancellationToken ct)
     {
@@ -431,6 +436,23 @@ public partial class DataSyncService
             // Shutdown / recycle: leave the row InProgress → resumed on the next start. Rows written so far stay
             // (they are matched by UniqueKey on the re-run, so no duplicates).
             throw;
+        }
+        catch (ErpWindowClosedException wex)
+        {
+            // Outside the ERP time window: not a failure — back to Pending, the attempt is not counted.
+            _logger.LogInformation("{api} {month:yyyy-MM} dealer '{dc}': {msg} — resumes in the next ERP window.", api, cp.PeriodStart, cp.DealerCode, wex.Message);
+            try
+            {
+                var at = DateTime.UtcNow;
+                await UpdateCheckpointAsync(cp.Id, s => s
+                    .SetProperty(c => c.Status, SyncCheckpointStatus.Pending)
+                    .SetProperty(c => c.Attempts, c => c.Attempts > 0 ? c.Attempts - 1 : 0)
+                    .SetProperty(c => c.LastError, Trunc(wex.Message, 1900))
+                    .SetProperty(c => c.UpdatedAt, at), CancellationToken.None);
+            }
+            catch (Exception saveEx) { _logger.LogError(saveEx, "Could not reset checkpoint {id}", cp.Id); }
+            return new PeriodResult(counts.Fetched, counts.Inserted, counts.Updated, counts.Unchanged, counts.Skipped,
+                wex.Message, ErpUnavailable: true, WindowClosed: true);
         }
         catch (Exception ex)
         {
@@ -511,12 +533,27 @@ public partial class DataSyncService
     private delegate Task RowSink(Type entityType, System.Collections.IList rows, KeyLookup lookup, KeyLookup? legacy,
                                   UpsertCounts counts, CancellationToken ct);
 
+    private static string ErpEndpoint(string api) => api switch
+    {
+        SyncApi.ServiceHistory => "djr", SyncApi.VehicleSales => "vsr",
+        SyncApi.VehicleDispatches => "vdr", SyncApi.LineOrderReport => "lor", _ => api
+    };
+
+    private Task AuditAsync(string api, string? dealer, DateOnly? from, DateOnly? to, string status,
+                            int fetched, int saved, long ms, string? error)
+        => _audit == null ? Task.CompletedTask
+         : _audit.LogAsync(api, ErpEndpoint(api), string.IsNullOrEmpty(dealer) ? "ALL" : dealer, from, to, status, fetched, saved, ms, error);
+
     private async Task FetchAndUpsertWindowAsync(string api, string dealerCode, DateTime from, DateTime to,
         DateOnly periodEnd, bool perDealer, string token, UpsertCounts counts, CancellationToken ct, RowSink? sink = null)
     {
         Task Write<T>(List<T> rows, KeyLookup lookup, KeyLookup? legacy) where T : class, IErpSyncRow
             => sink == null ? UpsertRowsAsync(rows, lookup, legacy, counts, ct) : sink(typeof(T), rows, lookup, legacy, counts, ct);
 
+        // audit: one row per ERP call (this window), counts as deltas
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        int f0 = counts.Fetched, s0 = counts.Inserted + counts.Updated + counts.Unchanged;
+        var dFrom = DateOnly.FromDateTime(from); var dTo = DateOnly.FromDateTime(to);
         try
         {
             switch (api)
@@ -607,15 +644,27 @@ public partial class DataSyncService
                 default:
                     throw new ArgumentException($"Unknown API '{api}'.");
             }
+            var fetchedNow = counts.Fetched - f0;
+            await AuditAsync(api, dealerCode, dFrom, dTo, fetchedNow == 0 ? "NoData" : "Success",
+                fetchedNow, counts.Inserted + counts.Updated + counts.Unchanged - s0, sw.ElapsedMilliseconds, null);
         }
         catch (Exception ex) when (ex is not OperationCanceledException && ShouldSplit(ex) && (to - from).TotalDays >= 1)
         {
             var days = (int)(to - from).TotalDays + 1;
             var mid  = from.AddDays(days / 2 - 1);
+            await AuditAsync(api, dealerCode, dFrom, dTo, "Split", counts.Fetched - f0, 0, sw.ElapsedMilliseconds,
+                $"split at {mid:dd.MM.yyyy}: " + Trunc(ex.Message, 1500));
             _logger.LogWarning("{api} {from:yyyy-MM-dd}..{to:yyyy-MM-dd} dealer '{dc}': {msg} — splitting at {mid:yyyy-MM-dd}.",
                 api, from, to, dealerCode, Trunc(ex.Message, 200), mid);
             await FetchAndUpsertWindowAsync(api, dealerCode, from, mid, periodEnd, perDealer, token, counts, ct, sink);
             await FetchAndUpsertWindowAsync(api, dealerCode, mid.AddDays(1), to, periodEnd, perDealer, token, counts, ct, sink);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException && !ex.Data.Contains("audited"))
+        {
+            ex.Data["audited"] = true;   // logged once, at the call that failed (not again by the outer windows)
+            await AuditAsync(api, dealerCode, dFrom, dTo, ex is ErpWindowClosedException ? "WindowClosed" : "Failed",
+                counts.Fetched - f0, 0, sw.ElapsedMilliseconds, ex.GetType().Name + ": " + Trunc(ex.InnerException?.Message ?? ex.Message, 1800));
+            throw;
         }
     }
 

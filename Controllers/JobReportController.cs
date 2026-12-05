@@ -42,6 +42,18 @@ public class JobReportController : ControllerBase
         return string.IsNullOrEmpty(t) || t.Length > 50 ? null : t;
     }
 
+    // Stored value = Cogxim uniqueKey + DealerCode, e.g. 675675 + CUS0967 → "675675CUS0967"
+    // (Cogxim's uniqueKey alone is not unique across dealers). Not doubled if already suffixed; null if > 50 chars.
+    private static string? CogximKey(string? rawKey, string? dealerCode)
+    {
+        var k = CleanCogximKey(rawKey);
+        if (k == null) return null;
+        var dc = dealerCode?.Trim().ToUpperInvariant();
+        if (string.IsNullOrEmpty(dc) || k.EndsWith(dc, StringComparison.OrdinalIgnoreCase)) return k;
+        var combined = k + dc;
+        return combined.Length > 50 ? null : combined;
+    }
+
     private static string BuildKey(string? dealerCode, string? jobNo, DateOnly? jobDate, string? chassisNo)
         => $"{dealerCode?.Trim().ToUpperInvariant()}{jobNo?.Trim().ToUpperInvariant()}{jobDate?.ToString("yyyy-MM-dd")}{chassisNo?.Trim().ToUpperInvariant()}";
 
@@ -522,7 +534,10 @@ public class JobReportController : ControllerBase
             q = q.Where(x => x.ChassisNo == chassisNo);
 
         if (!string.IsNullOrEmpty(cogximUniqueKey))
-            q = q.Where(x => x.CogximUniqueKey == cogximUniqueKey);
+        {
+            var ck = cogximUniqueKey.Trim();   // accepts "675675CUS0967" or plain Cogxim key "675675"
+            q = q.Where(x => x.CogximUniqueKey == ck || x.CogximUniqueKey == ck + x.DealerCode);
+        }
 
         if (fromDate.HasValue)
             q = q.Where(x => x.JobDate >= fromDate.Value);
@@ -571,6 +586,17 @@ public class JobReportController : ControllerBase
                                                .FirstOrDefaultAsync(x => x.UniqueKey == uniqueKey);
         if (existing != null)
             return Conflict(new { error = "A record with this DealerCode+JobNo+JobDate+ChassisNo already exists.", ExistingId = existing.Id });
+        var newCk = CogximKey(CleanCogximKey(input.CogximUniqueKey) ?? CleanCogximKey(input.UniqueKey), input.DealerCode);
+        if (newCk != null)
+        {
+            var dup = await _db.DmsJobReports.AsNoTracking().Where(x => x.CogximUniqueKey == newCk).Select(x => (int?)x.Id).FirstOrDefaultAsync();
+            if (dup != null)
+            {
+                _logger.LogWarning("JobReport create: duplicate Cogxim job card {ck} (row {id}) — not inserted", newCk, dup);
+                return Conflict(new { error = "DUPLICATE: this Cogxim job card (CogximUniqueKey) already exists — not inserted. Use PUT to update.",
+                                      CogximUniqueKey = newCk, ExistingId = dup });
+            }
+        }
 
         var complaints = BuildComplaints(input.Complaints, input.CustomerVoice, input.ComplaintCode);
 
@@ -609,7 +635,7 @@ public class JobReportController : ControllerBase
             JobEndDate        = input.JobEndDate,
             CreatedThrough    = input.CreatedThrough,
             UniqueKey         = uniqueKey,
-            CogximUniqueKey   = CleanCogximKey(input.CogximUniqueKey) ?? CleanCogximKey(input.UniqueKey),
+            CogximUniqueKey   = CogximKey(CleanCogximKey(input.CogximUniqueKey) ?? CleanCogximKey(input.UniqueKey), input.DealerCode),
             CreatedAt         = DateTime.UtcNow,
             UpdatedAt         = DateTime.UtcNow,
             Complaints        = complaints
@@ -682,7 +708,7 @@ public class JobReportController : ControllerBase
         existing.JobEndDate        = input.JobEndDate;
         existing.CreatedThrough    = input.CreatedThrough;
         existing.UniqueKey         = BuildKey(input.DealerCode, input.JobNo, input.JobDate, input.ChassisNo);
-        var cogximKey = CleanCogximKey(input.CogximUniqueKey) ?? CleanCogximKey(input.UniqueKey);
+        var cogximKey = CogximKey(CleanCogximKey(input.CogximUniqueKey) ?? CleanCogximKey(input.UniqueKey), input.DealerCode);
         if (cogximKey != null) existing.CogximUniqueKey = cogximKey;
         existing.UpdatedAt         = DateTime.UtcNow;
 
@@ -772,7 +798,7 @@ public class JobReportController : ControllerBase
                 case "Technician":        existing.Technician = value; break;
                 case "JobEndDate":        existing.JobEndDate = ParseDate(value); break;
                 case "CreatedThrough":    existing.CreatedThrough = value; break;
-                case "CogximUniqueKey":   existing.CogximUniqueKey = CleanCogximKey(value); break;
+                case "CogximUniqueKey":   existing.CogximUniqueKey = CogximKey(value, existing.DealerCode); break;
                 default:
                     _logger.LogWarning("PATCH JobReport {id}: unknown field '{field}' ignored", id, kvp.Key);
                     break;
@@ -826,10 +852,14 @@ public class JobReportController : ControllerBase
         var r = await UpsertRecordsAsync(records);
         _logger.LogInformation("JobReport bulk (POST): {ins} inserted, {upd} updated, {unc} unchanged, {fail} failed",
             r.Inserted, r.Updated, r.UnchangedKeys.Count, r.Failed.Count);
+        await AuditPushAsync("POST", records, r);
 
         if (r.Failed.Count > 0)
             return Ok(new { Inserted = r.Inserted, Updated = r.Updated, SkippedDuplicates = r.UnchangedKeys.Count, SkippedKeys = r.UnchangedKeys,
-                            Failed = r.Failed.Count, FailedKeys = r.Failed.Select(f => f.Key), Errors = r.Failed.Select(f => f.Error).Distinct() });
+                            Failed = r.Failed.Count, FailedKeys = r.Failed.Select(f => f.Key), Errors = r.Failed.Select(f => f.Error).Distinct(),
+                            Warnings = r.Warnings });
+        if (r.Warnings.Count > 0)
+            return Ok(new { Inserted = r.Inserted, Updated = r.Updated, SkippedDuplicates = r.UnchangedKeys.Count, SkippedKeys = r.UnchangedKeys, Warnings = r.Warnings });
         return Ok(new { Inserted = r.Inserted, Updated = r.Updated, SkippedDuplicates = r.UnchangedKeys.Count, SkippedKeys = r.UnchangedKeys });
     }
 
@@ -846,51 +876,123 @@ public class JobReportController : ControllerBase
         var r = await UpsertRecordsAsync(records);
         _logger.LogInformation("JobReport bulk upsert: {ins} inserted, {upd} updated, {unc} unchanged, {fail} failed",
             r.Inserted, r.Updated, r.UnchangedKeys.Count, r.Failed.Count);
+        await AuditPushAsync("PUT", records, r);
 
         if (r.Failed.Count > 0)
             return Ok(new { Inserted = r.Inserted, Updated = r.Updated, Unchanged = r.UnchangedKeys.Count,
-                            Conflicted = r.Failed.Count, ConflictedKeys = r.Failed.Select(f => f.Key), Errors = r.Failed.Select(f => f.Error).Distinct() });
+                            Conflicted = r.Failed.Count, ConflictedKeys = r.Failed.Select(f => f.Key), Errors = r.Failed.Select(f => f.Error).Distinct(),
+                            Warnings = r.Warnings });
+        if (r.Warnings.Count > 0)
+            return Ok(new { Inserted = r.Inserted, Updated = r.Updated, Unchanged = r.UnchangedKeys.Count, Warnings = r.Warnings });
         return Ok(new { Inserted = r.Inserted, Updated = r.Updated, Unchanged = r.UnchangedKeys.Count });
     }
 
-    private sealed record UpsertOutcome(int Inserted, int Updated, List<string> UnchangedKeys, List<(string Key, string Error)> Failed);
+    // DMS_SyncAuditLog row per Cogxim push (never fails the request).
+    private async Task AuditPushAsync(string verb, List<JobReportRecordDto> records, UpsertOutcome r)
+    {
+        try
+        {
+            var audit = HttpContext?.RequestServices.GetService<AutoGeniusSync.Services.SyncAudit>();
+            if (audit == null) return;
+            var dealers = records.Select(x => x.DealerCode?.Trim()).Where(x => !string.IsNullOrEmpty(x)).Distinct().ToList();
+            var dates = records.Where(x => x.JobDate.HasValue).Select(x => x.JobDate!.Value).ToList();
+            var status = r.Failed.Count > 0 ? (r.Inserted + r.Updated > 0 ? "PartialFailed" : "Failed")
+                       : r.Warnings.Count > 0 ? "DuplicateWarning" : "Success";
+            var msg = $"{verb}: {r.Inserted} inserted, {r.Updated} updated, {r.UnchangedKeys.Count} unchanged, {r.Failed.Count} failed";
+            if (r.Failed.Count > 0)
+                msg += " | " + string.Join("; ", r.Failed.Take(10).Select(f => $"{f.Key}: {f.Error}"));
+            if (r.Warnings.Count > 0)
+                msg += $" | {r.Warnings.Count} warning(s): " + string.Join("; ", r.Warnings.Take(10));
+            await audit.LogAsync("JobReport", "cogxim-push", dealers.Count == 1 ? dealers[0] : $"MULTI({dealers.Count})",
+                dates.Count > 0 ? dates.Min() : null, dates.Count > 0 ? dates.Max() : null, status,
+                records.Count, r.Inserted + r.Updated + r.UnchangedKeys.Count, 0, msg, "CogximPush");
+        }
+        catch (Exception ex) { _logger.LogDebug("JobReport push audit skipped: {msg}", ex.Message); }
+    }
 
-    // Shared by POST and PUT /bulk: insert new job cards, update changed ones, skip identical ones.
+    private sealed record UpsertOutcome(int Inserted, int Updated, List<string> UnchangedKeys, List<(string Key, string Error)> Failed,
+                                        List<string> Warnings);
+
+    // Same Cogxim job card = same CogximUniqueKey (Cogxim uniqueKey + DealerCode). It is matched FIRST, so a job
+    // card whose JobDate / ChassisNo / JobNo changed in Cogxim UPDATES its row instead of inserting a duplicate.
+    // Without a Cogxim key the match is our UniqueKey (DealerCode+JobNo+JobDate+ChassisNo), as before.
+    private static DmsJobReport? FindMatch(JobReportRecordDto r, List<DmsJobReport> existing, List<string> warnings)
+    {
+        DmsJobReport? byCk = r.CogximUniqueKey == null ? null
+            : existing.Where(x => string.Equals(x.CogximUniqueKey, r.CogximUniqueKey, StringComparison.OrdinalIgnoreCase))
+                      .OrderByDescending(x => x.Id).FirstOrDefault();
+        var byUk = existing.Where(x => x.UniqueKey == r.UniqueKey).OrderByDescending(x => x.Id).FirstOrDefault();
+
+        if (r.CogximUniqueKey != null)
+        {
+            var dupCount = existing.Count(x => string.Equals(x.CogximUniqueKey, r.CogximUniqueKey, StringComparison.OrdinalIgnoreCase));
+            if (dupCount > 1)
+                warnings.Add($"DUPLICATE in DB: CogximUniqueKey {r.CogximUniqueKey} is on {dupCount} rows — latest row updated; run Data/Sql/08_JobReport_RemoveDuplicates.sql");
+        }
+        if (byCk != null && byUk != null && byCk.Id != byUk.Id)
+            warnings.Add($"DUPLICATE in DB: job card {r.CogximUniqueKey} is on row {byCk.Id} and row {byUk.Id} (same DealerCode+JobNo+JobDate+ChassisNo) — row {byCk.Id} updated, no new row inserted");
+        if (byCk == null && byUk != null && byUk.CogximUniqueKey != null && r.CogximUniqueKey != null
+            && !string.Equals(byUk.CogximUniqueKey, r.CogximUniqueKey, StringComparison.OrdinalIgnoreCase))
+            warnings.Add($"Cogxim key changed for {r.UniqueKey}: {byUk.CogximUniqueKey} → {r.CogximUniqueKey} (same DealerCode+JobNo+JobDate+ChassisNo) — row {byUk.Id} updated, no new row inserted");
+        return byCk ?? byUk;
+    }
+
+    // Our UniqueKey follows the job card's current values — unless another row already holds it (existing duplicate).
+    private static void SetUniqueKey(DmsJobReport row, JobReportRecordDto r, List<DmsJobReport> existing)
+    {
+        if (row.UniqueKey == r.UniqueKey) return;
+        if (!existing.Any(x => x.Id != row.Id && x.UniqueKey == r.UniqueKey)) row.UniqueKey = r.UniqueKey;
+    }
+
+    private Task<List<DmsJobReport>> LoadCandidatesAsync(IReadOnlyCollection<JobReportRecordDto> recs)
+    {
+        var keys = recs.Select(r => r.UniqueKey!).Distinct().ToList();
+        var ckeys = recs.Where(r => r.CogximUniqueKey != null).Select(r => r.CogximUniqueKey!).Distinct().ToList();
+        return _db.DmsJobReports.Include(x => x.Complaints).AsSplitQuery()
+            .Where(x => (x.UniqueKey != null && keys.Contains(x.UniqueKey))
+                     || (x.CogximUniqueKey != null && ckeys.Contains(x.CogximUniqueKey)))
+            .ToListAsync();
+    }
+
+    // Shared by POST and PUT /bulk: insert new job cards, update changed ones, skip identical ones. Never inserts a
+    // second row for the same Cogxim job card; every duplicate found is returned in "Warnings" and logged.
     private async Task<UpsertOutcome> UpsertRecordsAsync(List<JobReportRecordDto> records)
     {
         foreach (var r in records)
         {
-            // Keep Cogxim's own id (sent in "uniqueKey", e.g. 127318) before our key replaces it.
-            r.CogximUniqueKey = CleanCogximKey(r.CogximUniqueKey) ?? CleanCogximKey(r.UniqueKey);
+            // Keep Cogxim's own id (sent in "uniqueKey", e.g. 675675) + DealerCode before our key replaces it.
+            r.CogximUniqueKey = CogximKey(CleanCogximKey(r.CogximUniqueKey) ?? CleanCogximKey(r.UniqueKey), r.DealerCode);
             r.UniqueKey = UniqueKeyBuilder.JobReport(r.DealerCode, r.JobNo, r.JobDate, r.ChassisNo);
         }
 
-        var deduped = records.GroupBy(r => r.UniqueKey).Select(g => g.Last()).ToList();
+        var warnings = new List<string>();
+        // Same job card twice in ONE payload → the last one wins (by Cogxim key, else by our key).
+        var deduped = records.GroupBy(r => r.CogximUniqueKey ?? ("UK:" + r.UniqueKey), StringComparer.OrdinalIgnoreCase)
+                             .Select(g =>
+                             {
+                                 if (g.Count() > 1) warnings.Add($"Payload has job card {g.Key} {g.Count()} times — only the last one used");
+                                 return g.Last();
+                             })
+                             .GroupBy(r => r.UniqueKey).Select(g => g.Last()).ToList();
 
         int inserted = 0, updated = 0;
         var unchangedKeys = new List<string>();
         var failed = new List<(string Key, string Error)>();
 
-        // Batches of BatchSize: existing rows (with complaints) loaded per batch only, change tracker
-        // cleared after each batch. Unchanged records are not updated and get no new audit entry.
         foreach (var chunk in deduped.Chunk(BatchSize))
         {
-            var keys = chunk.Select(r => r.UniqueKey!).ToList();
-            var existing = await _db.DmsJobReports
-                .Include(x => x.Complaints)
-                .AsSplitQuery()
-                .Where(x => x.UniqueKey != null && keys.Contains(x.UniqueKey))
-                .ToListAsync();
-            var lookup = existing.GroupBy(x => x.UniqueKey!).ToDictionary(g => g.Key, g => g.First());
-
+            var existing = await LoadCandidatesAsync(chunk);
             int chunkInserted = 0, chunkUpdated = 0;
             var chunkUnchanged = new List<string>();
+            var chunkWarnings = new List<string>();
             foreach (var r in chunk)
             {
-                if (lookup.TryGetValue(r.UniqueKey!, out var row))
+                var row = FindMatch(r, existing, chunkWarnings);
+                if (row != null)
                 {
-                    if (SameContent(row, MapJobReport(r))) { chunkUnchanged.Add(r.UniqueKey!); continue; }
+                    if (row.UniqueKey == r.UniqueKey && SameContent(row, MapJobReport(r))) { chunkUnchanged.Add(r.UniqueKey!); continue; }
                     ApplyJobReport(row, r);
+                    SetUniqueKey(row, r, existing);
                     row.Action = AppendActionLog(row.Action, "BULK_UPDATE", r);
                     row.UpdatedAt = DateTime.UtcNow;
                     chunkUpdated++;
@@ -900,6 +1002,7 @@ public class JobReportController : ControllerBase
                     var entity = MapJobReport(r);
                     entity.Action = AppendActionLog(null, "BULK_INSERT", r);
                     _db.DmsJobReports.Add(entity);
+                    existing.Add(entity);           // a later record of this chunk matches it instead of inserting again
                     chunkInserted++;
                 }
             }
@@ -910,12 +1013,12 @@ public class JobReportController : ControllerBase
                 inserted += chunkInserted;
                 updated  += chunkUpdated;
                 unchangedKeys.AddRange(chunkUnchanged);
+                warnings.AddRange(chunkWarnings);
             }
             catch (DbUpdateException ex)
             {
-                // Usually a concurrent insert of the same job card (unique index on UniqueKey), sometimes one bad
-                // value (e.g. text longer than its column). Don't let one record roll back the whole batch:
-                // retry row-by-row so every good record is still saved; the bad ones are reported with the reason.
+                // Usually a concurrent insert of the same job card, sometimes one bad value (e.g. text longer than
+                // its column). Retry row-by-row so every good record is still saved; bad ones are reported.
                 _logger.LogWarning("JobReport bulk save failed ({msg}) — retrying row-by-row",
                     ex.InnerException?.Message ?? ex.Message);
                 _db.ChangeTracker.Clear();
@@ -924,13 +1027,13 @@ public class JobReportController : ControllerBase
                 {
                     try
                     {
-                        var row = await _db.DmsJobReports.Include(x => x.Complaints)
-                            .FirstOrDefaultAsync(x => x.UniqueKey == r.UniqueKey);
-
+                        var cands = await LoadCandidatesAsync(new[] { r });
+                        var row = FindMatch(r, cands, warnings);
                         if (row != null)
                         {
-                            if (SameContent(row, MapJobReport(r))) { unchangedKeys.Add(r.UniqueKey!); continue; }
+                            if (row.UniqueKey == r.UniqueKey && SameContent(row, MapJobReport(r))) { unchangedKeys.Add(r.UniqueKey!); continue; }
                             ApplyJobReport(row, r);
+                            SetUniqueKey(row, r, cands);
                             row.Action = AppendActionLog(row.Action, "BULK_UPDATE", r);
                             row.UpdatedAt = DateTime.UtcNow;
                             await _db.SaveChangesAsync();
@@ -949,7 +1052,7 @@ public class JobReportController : ControllerBase
                     {
                         var reason = rowEx.InnerException?.Message ?? rowEx.Message;
                         _logger.LogError("JobReport record {key} not saved: {msg}", r.UniqueKey, reason);
-                        failed.Add((r.UniqueKey ?? "(no key)", reason.Length > 300 ? reason[..300] : reason));
+                        failed.Add((r.CogximUniqueKey ?? r.UniqueKey ?? "(no key)", reason.Length > 300 ? reason[..300] : reason));
                     }
                     finally
                     {
@@ -963,7 +1066,9 @@ public class JobReportController : ControllerBase
             }
         }
 
-        return new UpsertOutcome(inserted, updated, unchangedKeys, failed);
+        warnings = warnings.Distinct().ToList();
+        foreach (var w in warnings) _logger.LogWarning("JobReport push WARNING: {w}", w);
+        return new UpsertOutcome(inserted, updated, unchangedKeys, failed, warnings);
     }
 
     private static DmsJobReport MapJobReport(JobReportRecordDto r)

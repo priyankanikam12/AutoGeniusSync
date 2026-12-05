@@ -23,10 +23,40 @@ public sealed class ErpAuthorizationException : Exception
 // The ERP server (IIS in front of the AutoGenius ERP) answered 5xx or an HTML error page instead of JSON —
 // e.g. "HTTP Error 503. The service is unavailable." (application pool stopped / overloaded / recycling).
 // This is an ERP-side outage, NOT a parse problem and NOT "no data": the period must NOT be marked completed.
-public sealed class ErpUnavailableException : Exception
+public class ErpUnavailableException : Exception
 {
     public int HttpStatus { get; }
     public ErpUnavailableException(int status, string message) : base(message) => HttpStatus = status;
+}
+
+// ERP call refused because it is outside the allotted ERP time window — either our own gate
+// (Sync:ErpWindowsIst) or the ERP itself: Valid=false "Invalid time period. Alloted time is 0700Hrs - 0800Hrs
+// and 2000Hrs - 2100Hrs". Not a data error: the period is NOT counted as an attempt and resumes next window.
+public sealed class ErpWindowClosedException : ErpUnavailableException
+{
+    public ErpWindowClosedException(string message) : base(0, message) { }
+}
+
+// Session cookie shared by every ERP request (the DJR report needs ASP.NET_SessionId — Cogxim, 05.12.2026).
+// One container for the whole process, so the cookie survives HttpClient handler rotation. Filled by the
+// ERP login response (Set-Cookie) and/or AutoGeniusERP:SessionCookie in appsettings.
+public static class ErpCookies
+{
+    public static readonly System.Net.CookieContainer Container = new();
+
+    public static void Seed(IConfiguration config)
+    {
+        var raw = config["AutoGeniusERP:SessionCookie"];       // e.g. "ASP.NET_SessionId=rvha1lrubxutyaatw1xyl0fh"
+        var baseUrl = config["AutoGeniusERP:BaseUrl"];
+        if (string.IsNullOrWhiteSpace(raw) || string.IsNullOrWhiteSpace(baseUrl)) return;
+        var uri = new Uri(baseUrl);
+        foreach (var part in raw.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var eq = part.IndexOf('=');
+            if (eq <= 0) continue;
+            Container.Add(uri, new System.Net.Cookie(part[..eq].Trim(), part[(eq + 1)..].Trim(), "/"));
+        }
+    }
 }
 
 // The ERP answered with a body larger than AutoGeniusERP:MaxResponseMB. The caller must ask for a
@@ -86,6 +116,14 @@ public class ErpApiService
     // Time of the last forced re-login (avoids a login storm if the ERP keeps refusing).
     private static DateTime _lastForcedRefreshUtc = DateTime.MinValue;
 
+    // "Invalid time period. Alloted time is 0700Hrs - 0800Hrs and 2000Hrs - 2100Hrs"
+    private static bool LooksLikeWindowClosed(string? description)
+    {
+        if (string.IsNullOrWhiteSpace(description)) return false;
+        var d = description.ToLowerInvariant();
+        return d.Contains("invalid time period") || d.Contains("alloted time") || d.Contains("allotted time");
+    }
+
     private static bool LooksLikeAuthRefusal(string? description)
     {
         if (string.IsNullOrWhiteSpace(description)) return false;
@@ -125,7 +163,7 @@ public class ErpApiService
     private void EnsureErpWindowOpen(string what)
     {
         if (!ErpWindow.IsOpen(_config, DateTime.UtcNow))
-            throw new ErpUnavailableException(0,
+            throw new ErpWindowClosedException(
                 $"ERP call not sent — outside the allowed ERP windows ({ErpWindow.Describe(_config)}): {what}");
     }
 
@@ -881,6 +919,10 @@ public class ErpApiService
                 {
                     throw;   // retrying returns the same size — the caller must split the window
                 }
+                catch (ErpWindowClosedException)
+                {
+                    throw;   // outside the ERP time window — retrying now cannot help
+                }
                 catch (JsonException)
                 {
                     // Bubble parse failures straight up — no point retrying
@@ -1358,6 +1400,8 @@ public class ErpApiService
                 {
                     var desc = Trunc(result?.Description ?? "(no description)", 200);
                     _logger.LogWarning("ERP replied Valid=false for {url}: {desc}", url, desc);
+                    if (LooksLikeWindowClosed(result?.Description))
+                        throw new ErpWindowClosedException($"ERP time window closed ('{desc}') — {url}");
                     if (LooksLikeAuthRefusal(result?.Description))
                         throw new ErpAuthorizationException($"ERP authorization refused ('{desc}') for {url}");
                     if (LooksLikeServerError(result?.Description))
@@ -1407,6 +1451,8 @@ public class ErpApiService
             {
                 var tdesc = Trunc((root["Description"] ?? root["description"])?.ToString() ?? "(no description)", 200);
                 _logger.LogWarning("Tolerant parse: API returned Valid=false for {url}: {desc}", url, tdesc);
+                if (LooksLikeWindowClosed(tdesc))
+                    throw new ErpWindowClosedException($"ERP time window closed ('{tdesc}') — {url}");
                 if (LooksLikeAuthRefusal(tdesc))
                     throw new ErpAuthorizationException($"ERP authorization refused ('{tdesc}') for {url}");
                 var fullDesc = (root["Description"] ?? root["description"])?.ToString();

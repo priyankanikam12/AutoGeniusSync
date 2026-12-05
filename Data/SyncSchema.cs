@@ -88,6 +88,7 @@ IF OBJECT_ID(N'dbo.DMS_JobReport', N'U') IS NOT NULL AND COL_LENGTH(N'dbo.DMS_Jo
             await db.Database.ExecuteSqlRawAsync(@"
 IF OBJECT_ID(N'dbo.DMS_JobReport', N'U') IS NOT NULL
    AND NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'dbo.DMS_JobReport') AND name = N'IX_DMS_JobReport_CogximUniqueKey')
+   AND NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'dbo.DMS_JobReport') AND name = N'UQ_DMS_JobReport_CogximUniqueKey')
     CREATE INDEX IX_DMS_JobReport_CogximUniqueKey ON dbo.DMS_JobReport (CogximUniqueKey);", ct);
         }
         catch (Exception ex)

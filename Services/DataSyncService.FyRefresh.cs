@@ -36,9 +36,11 @@ public partial class DataSyncService
     internal const string FyApiPrefix = "FY_";
     private const string FyUnitColumn = "FyUnitKey";
 
-    // Faster reports first; the slow job report (DJR → ServiceHistory) last.
+    // ServiceHistory (job cards) first — highest priority, and with short ERP windows the last report in the
+    // list is the one that waits. A report whose ERP endpoint keeps failing is skipped (see FetchFyUnitsAsync),
+    // so it can never block the other reports.
     private static readonly string[] FyApiOrder =
-        { SyncApi.VehicleSales, SyncApi.VehicleDispatches, SyncApi.LineOrderReport, SyncApi.ServiceHistory };
+        { SyncApi.ServiceHistory, SyncApi.LineOrderReport, SyncApi.VehicleSales, SyncApi.VehicleDispatches };
 
     internal static DateOnly FinancialYearStart(DateOnly d)
         => d.Month >= 4 ? new DateOnly(d.Year, 4, 1) : new DateOnly(d.Year - 1, 4, 1);
@@ -48,6 +50,31 @@ public partial class DataSyncService
     // calls only in short windows (Sync:ErpWindowsIst). Older months are kept current by the upsert-only
     // previous-periods sync (never deleted). Example N = 2, run on 15.12.2026 → 01.11.2026 … 14.12.2026.
     internal int RecentMonths => Math.Max(0, _config.GetValue("FyRefresh:RecentMonths", 0));
+
+    // FyRefresh:IncludeToday = true → the run also loads TODAY's job cards created so far (e.g. the 20:00 window
+    // loads everything up to that time); otherwise up to yesterday.
+    internal bool IncludeToday => _config.GetValue("FyRefresh:IncludeToday", false);
+
+    private HashSet<string> CfgApis(string key) =>
+        (_config.GetSection(key).Get<string[]>() ?? Array.Empty<string>())
+            .Select(SyncApi.Normalize).Where(a => a != null).Select(a => a!).ToHashSet();
+
+    // FyRefresh:FullFyApis (e.g. ["ServiceHistory"]): these reports are deleted + reloaded for the WHOLE current FY
+    // (1 April → to-date); the others only for the last FyRefresh:RecentMonths months.
+    internal DateOnly TableRangeStart(string api, DateOnly toDate)
+        => CfgApis("FyRefresh:FullFyApis").Contains(api) ? FinancialYearStart(toDate) : RefreshRangeStart(toDate);
+
+    // "Today's refresh is done": with IncludeToday in ERP-window mode a run completed in an EARLIER window today
+    // does not count — the next window loads the job cards created since then.
+    internal bool IsRunDoneForNow(DmsFyRefreshState? last, DateOnly today) => IsRunDoneForNow(_config, last, today);
+
+    internal static bool IsRunDoneForNow(IConfiguration config, DmsFyRefreshState? last, DateOnly today)
+    {
+        if (last == null || last.Status != "Completed" || last.RunDate != today) return false;
+        if (!config.GetValue("FyRefresh:IncludeToday", false) || !ErpWindow.IsRestricted(config)) return true;
+        var winStart = ErpWindow.CurrentWindowStartUtc(config, DateTime.UtcNow);
+        return winStart == null || (last.CompletedAt ?? last.UpdatedAt) >= winStart.Value;
+    }
 
     internal DateOnly RefreshRangeStart(DateOnly yesterday)
     {
@@ -185,14 +212,30 @@ public partial class DataSyncService
                     else
                     {
                         problems.Add($"{api}: NOT replaced — {notDone} of {totalUnits} unit(s) not fetched yet/failed; previous data kept, retried on the next attempt");
+                        await AuditFyTableAsync(db, api, state, "TableNotReplaced", 0,
+                            $"{notDone} of {totalUnits} dealer unit(s) not fetched yet/failed — previous data kept; retried in the next ERP window");
                         continue;
                     }
                 }
 
                 await Progress($"checking and replacing {api} FY data{(partial ? $" (partial: {notDone} failed unit(s) keep previous data)" : "")}");
                 var newSwapped = string.Join(",", swapped.Append(api));
-                var swap = await SwapFyTableAsync(db, tables[api], state, newSwapped, partial, ct);
-                if (swap.Error != null) { problems.Add($"{api}: NOT replaced — {swap.Error}"); continue; }
+                // Delete + reload range of THIS table = exactly the range its units covered (never wider).
+                var rangeStart = await db.DmsSyncCheckpoints.AsNoTracking()
+                    .Where(c => c.ApiName == FyApiPrefix + api).MinAsync(c => (DateOnly?)c.PeriodStart, CancellationToken.None)
+                    ?? state.FyStart;
+                var rangeEnd = await db.DmsSyncCheckpoints.AsNoTracking()
+                    .Where(c => c.ApiName == FyApiPrefix + api).MaxAsync(c => (DateOnly?)c.PeriodEnd, CancellationToken.None)
+                    ?? state.ToDate;
+                var swap = await SwapFyTableAsync(db, tables[api], state, rangeStart, newSwapped, partial, ct, rangeEnd);
+                if (swap.Error != null)
+                {
+                    problems.Add($"{api}: NOT replaced — {swap.Error}");
+                    await AuditFyTableAsync(db, api, state, "TableNotReplaced", 0, swap.Error, rangeStart);
+                    continue;
+                }
+                await AuditFyTableAsync(db, api, state, partial ? "TablePartial" : "TableReplaced", swap.Inserted,
+                    $"deleted {swap.Deleted}, inserted {swap.Inserted}" + (partial ? $"; {notDone} failed unit(s) kept previous data" : ""), rangeStart);
 
                 overall.RecordsInserted += swap.Inserted;
                 notes.Add($"{api}: replaced {swap.Deleted} FY row(s) with {swap.Inserted} fresh row(s)"
@@ -256,14 +299,15 @@ public partial class DataSyncService
         var abandonAfter = TimeSpan.FromHours(Math.Max(1, _config.GetValue("FyRefresh:AbandonAfterHours", 48)));
 
         var last = await db.DmsFyRefreshStates.OrderByDescending(s => s.Id).FirstOrDefaultAsync(ct);
-        if (last != null && last.Status == "Completed" && last.RunDate == today)
+        if (IsRunDoneForNow(last, today))
             return null;
+        var toDate = IncludeToday ? today : yesterday;
 
         // Unfinished run (e.g. stopped by an IIS recycle, or still busy from last night): continue it with its
         // own date range — its staging data and completed units are kept. Failed units get fresh attempts.
         // Recent-months mode (one run fits in one ERP window): an unfinished run of an EARLIER day is replaced by
         // today's run (new range up to yesterday) instead of being resumed with its old end date.
-        var restartDaily = RecentMonths > 0 && _config.GetValue("FyRefresh:RestartDaily", true);
+        var restartDaily = RecentMonths > 0 && _config.GetValue("FyRefresh:RestartDaily", false);   // false: a run that needs several ERP windows always finishes
         if (last != null && last.Status == "Fetching" && DateTime.UtcNow - last.StartedAt < abandonAfter
             && !(restartDaily && last.RunDate < today))
         {
@@ -274,6 +318,7 @@ public partial class DataSyncService
                 .ExecuteUpdateAsync(x => x.SetProperty(c => c.Status, SyncCheckpointStatus.Pending)
                                           .SetProperty(c => c.Attempts, 0), ct);
             if (reset > 0) _logger.LogInformation("FY refresh — {n} unfinished/failed unit(s) queued again.", reset);
+            await RefreshEveryWindowApisAsync(db, last, today, progress, ct);
             return last;
         }
         if (last != null && last.Status == "Fetching")
@@ -284,7 +329,7 @@ public partial class DataSyncService
 
         var state = new DmsFyRefreshState
         {
-            RunDate = today, FyStart = RefreshRangeStart(yesterday), ToDate = yesterday,
+            RunDate = today, FyStart = FyApiOrder.Min(a => TableRangeStart(a, toDate)), ToDate = toDate,
             Status = "Fetching", StartedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow
         };
         db.DmsFyRefreshStates.Add(state);
@@ -319,17 +364,26 @@ CREATE INDEX [IX_FyStage_Key] ON {t.Stage} ([UniqueKey]);";
             .Select(SyncApi.Normalize).Where(a => a != null && a != SyncApi.LineOrderReport).ToHashSet();   // LOR needs a dealer
 
         var now = DateTime.UtcNow;
+        // FyRefresh:WholeRangeUnitApis (e.g. ["ServiceHistory"]): ONE ERP call per dealer for the whole range
+        // (527 calls instead of 527 × months — fits the 1-hour ERP window). A dealer whose answer is too large /
+        // makes the ERP fail is split automatically into smaller date windows.
+        var wholeRangeApis = CfgApis("FyRefresh:WholeRangeUnitApis");
         var units = new List<DmsSyncCheckpoint>();
         foreach (var api in FyApiOrder)
         {
+            var tStart = TableRangeStart(api, state.ToDate);
             if (perDayApis.Contains(api))
             {
-                for (var d = state.FyStart; d <= state.ToDate; d = d.AddDays(1))
+                for (var d = tStart; d <= state.ToDate; d = d.AddDays(1))
                     units.Add(NewUnit(api, "", d, d, now));
+            }
+            else if (wholeRangeApis.Contains(api))
+            {
+                foreach (var dealer in dealers) units.Add(NewUnit(api, dealer, tStart, state.ToDate, now));
             }
             else
             {
-                for (var m = state.FyStart; m <= state.ToDate; m = m.AddMonths(1))
+                for (var m = tStart; m <= state.ToDate; m = m.AddMonths(1))
                 {
                     var end = m.AddMonths(1).AddDays(-1);
                     if (end > state.ToDate) end = state.ToDate;
@@ -349,6 +403,59 @@ CREATE INDEX [IX_FyStage_Key] ON {t.Stage} ([UniqueKey]);";
         _logger.LogInformation("FY refresh {from:dd.MM.yyyy}–{to:dd.MM.yyyy}: {n} ERP unit(s) planned ({d} dealers; all-dealer per-day APIs: {pd}).",
             state.FyStart, state.ToDate, units.Count, dealers.Count, perDayApis.Count == 0 ? "none" : string.Join(",", perDayApis));
         return state;
+    }
+
+    // FyRefresh:EveryWindowApis (e.g. ["ServiceHistory"]): these tables are fetched and replaced again in EVERY ERP
+    // window (07–08 and 20–21), even while the other tables of the same run are still being fetched. When such a
+    // table was already replaced with data fetched before the current window started, its units are re-planned
+    // up to TODAY and it is fetched first again. Delete + insert by UniqueKey in one transaction → never duplicates.
+    private async Task RefreshEveryWindowApisAsync(AppDbContext db, DmsFyRefreshState state, DateOnly today,
+                                                   Func<string, Task> progress, CancellationToken ct)
+    {
+        var apis = CfgApis("FyRefresh:EveryWindowApis");
+        if (apis.Count == 0) return;
+        var winStart = ErpWindow.CurrentWindowStartUtc(_config, DateTime.UtcNow);
+        var swapped = (state.SwappedTables ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries).ToList();
+        var toDate = IncludeToday ? today : today.AddDays(-1);
+        var wholeRangeApis = CfgApis("FyRefresh:WholeRangeUnitApis");
+        List<string>? dealers = null;
+
+        foreach (var api in FyApiOrder.Where(apis.Contains))
+        {
+            if (!swapped.Contains(api)) continue;   // not replaced yet in this run → it is being fetched anyway
+            var lastFetch = await db.DmsSyncCheckpoints.AsNoTracking()
+                .Where(c => c.ApiName == FyApiPrefix + api).MaxAsync(c => c.CompletedAt, ct);
+            if (lastFetch != null && winStart != null && lastFetch >= winStart) continue;   // already fresh in this window
+
+            await progress($"{api}: refreshing again in this ERP window (range up to {toDate:dd.MM.yyyy})");
+            dealers ??= await GetSyncDealerCodesAsync(ct);
+            var t = GetFyTable(db, api);
+#pragma warning disable EF1002 // name comes from the EF model
+            await db.Database.ExecuteSqlRawAsync($"TRUNCATE TABLE {t.Stage};", ct);
+#pragma warning restore EF1002
+            await db.DmsSyncCheckpoints.Where(c => c.ApiName == FyApiPrefix + api).ExecuteDeleteAsync(ct);
+
+            var now = DateTime.UtcNow; var tStart = TableRangeStart(api, toDate);
+            var units = new List<DmsSyncCheckpoint>();
+            if (wholeRangeApis.Contains(api))
+                foreach (var d in dealers) units.Add(NewUnit(api, d, tStart, toDate, now));
+            else
+                for (var m = tStart; m <= toDate; m = m.AddMonths(1))
+                {
+                    var end = m.AddMonths(1).AddDays(-1); if (end > toDate) end = toDate;
+                    foreach (var d in dealers) units.Add(NewUnit(api, d, m, end, now));
+                }
+            db.DmsSyncCheckpoints.AddRange(units);
+            await db.SaveChangesAsync(ct);
+            foreach (var u in units) db.Entry(u).State = EntityState.Detached;
+
+            swapped.Remove(api);
+            state.SwappedTables = string.Join(",", swapped);
+            state.UpdatedAt = DateTime.UtcNow;
+            await db.SaveChangesAsync(ct);
+            _logger.LogInformation("FY refresh — {api}: {n} unit(s) re-planned for this ERP window ({from:dd.MM.yyyy}–{to:dd.MM.yyyy}).",
+                api, units.Count, tStart, toDate);
+        }
     }
 
     // SELECT INTO copies computed columns as ordinary NOT NULL columns (DMS_ServiceHistory.JobStatus) and keeps
@@ -412,6 +519,8 @@ IF LEN(@sql) > 0 EXEC sp_executesql @sql;";
                     || wEnd == null || DateTime.UtcNow >= wEnd.Value - ErpWindow.StopBeforeEnd)
                     return new FyFetchResult(fetched, windowEnded, true);
                 var r = await ProcessFyUnitAsync(api, table, cp, ct);
+                if (r.WindowClosed)
+                    return new FyFetchResult(fetched, "ERP time window closed (ERP: \"Invalid time period\") — remaining units continue in the next ERP window", true);
                 fetched += r.Fetched;
                 if (r.Error == null) consecutive = 0;
                 else
@@ -419,6 +528,11 @@ IF LEN(@sql) > 0 EXEC sp_executesql @sql;";
                     if (r.AuthError) return new FyFetchResult(fetched, "ERP refused authorization — run stopped", true);
                     if (r.ErpUnavailable && ++consecutive >= unavailableLimit)
                     {
+                        // Short ERP windows: do not spend the window waiting for one broken report endpoint —
+                        // move on to the next report; this one's remaining units are retried next window.
+                        if (ErpWindow.IsRestricted(_config))
+                            return new FyFetchResult(fetched,
+                                "ERP unavailable for this report — skipped to the next report; remaining units retried in the next ERP window", false);
                         if (coolDowns >= maxCoolDowns)
                             return new FyFetchResult(fetched, "ERP unavailable repeatedly — fetching stopped, resumes on the next attempt", true);
                         if (erpDeadlineUtc.HasValue && DateTime.UtcNow + coolDown >= erpDeadlineUtc.Value)
@@ -478,6 +592,21 @@ IF LEN(@sql) > 0 EXEC sp_executesql @sql;";
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             throw;   // unit stays InProgress → fetched again on resume (its staged rows are deleted first)
+        }
+        catch (ErpWindowClosedException wex)
+        {
+            // Outside the ERP time window: unit back to Pending (attempt not counted), resumes next window.
+            try
+            {
+                var at = DateTime.UtcNow;
+                await UpdateCheckpointAsync(cp.Id, s => s
+                    .SetProperty(c => c.Status, SyncCheckpointStatus.Pending)
+                    .SetProperty(c => c.Attempts, c => c.Attempts > 0 ? c.Attempts - 1 : 0)
+                    .SetProperty(c => c.LastError, Trunc(wex.Message, 1900))
+                    .SetProperty(c => c.UpdatedAt, at), CancellationToken.None);
+            }
+            catch (Exception saveEx) { _logger.LogError(saveEx, "Could not reset FY unit {id}", cp.Id); }
+            return new PeriodResult(counts.Fetched, 0, 0, 0, 0, wex.Message, ErpUnavailable: true, WindowClosed: true);
         }
         catch (Exception ex)
         {
@@ -549,10 +678,10 @@ IF LEN(@sql) > 0 EXEC sp_executesql @sql;";
 
     private sealed record FySwapResult(int Deleted, int Inserted, string? Error);
 
-    private async Task<FySwapResult> SwapFyTableAsync(AppDbContext db, FyTableInfo t, DmsFyRefreshState state, string newSwapped,
-                                                      bool partial, CancellationToken ct)
+    private async Task<FySwapResult> SwapFyTableAsync(AppDbContext db, FyTableInfo t, DmsFyRefreshState state, DateOnly rangeStart,
+                                                      string newSwapped, bool partial, CancellationToken ct, DateOnly? rangeEnd = null)
     {
-        var fyStart = state.FyStart; var toDate = state.ToDate;
+        var fyStart = rangeStart; var toDate = rangeEnd ?? state.ToDate;
         var minRatio  = _config.GetValue("FyRefresh:MinRowRatio", 0.5);
         var maxOutside = _config.GetValue("FyRefresh:MaxOutOfRangeRatio", 0.02);
         var conn = (SqlConnection)db.Database.GetDbConnection();
@@ -696,6 +825,31 @@ SELECT @del1 + @del2, @ins;";
             _logger.LogError(ex, "FY refresh — {api}: replacement rolled back, previous data kept.", t.Api);
             return new FySwapResult(0, 0, "database error during replace, rolled back, previous data kept: " + Trunc(ex.Message, 300));
         }
+    }
+
+    // Audit: one summary row per table + one "Skipped" row per dealer unit that is not fetched (why = its last error).
+    private async Task AuditFyTableAsync(AppDbContext db, string api, DmsFyRefreshState state, string status, int saved,
+                                         string message, DateOnly? rangeStart = null)
+    {
+        if (_audit == null) return;
+        try
+        {
+            var units = await db.DmsSyncCheckpoints.AsNoTracking()
+                .Where(c => c.ApiName == FyApiPrefix + api)
+                .Select(c => new { c.DealerCode, c.PeriodStart, c.PeriodEnd, c.Status, c.RecordsFetched, c.Attempts, c.LastError })
+                .ToListAsync(CancellationToken.None);
+            var from = rangeStart ?? (units.Count > 0 ? units.Min(u => u.PeriodStart) : state.FyStart);
+            var fetched = units.Where(u => u.Status == SyncCheckpointStatus.Completed).Sum(u => (long)u.RecordsFetched);
+            var notDone = units.Where(u => u.Status != SyncCheckpointStatus.Completed).ToList();
+            await _audit.LogAsync(api, "TABLE", null, from, units.Count > 0 ? units.Max(u => u.PeriodEnd) : state.ToDate, status, (int)Math.Min(int.MaxValue, fetched), saved, 0,
+                $"{message} | units: {units.Count - notDone.Count} done, {notDone.Count} not done", "FyRefresh");
+            var max = Math.Max(0, _config.GetValue("Audit:MaxSkippedRowsPerTable", 1000));
+            foreach (var u in notDone.Take(max))
+                await _audit.LogAsync(api, ErpEndpoint(api), string.IsNullOrEmpty(u.DealerCode) ? "ALL" : u.DealerCode,
+                    u.PeriodStart, u.PeriodEnd, "Skipped", 0, 0, 0,
+                    $"{u.Status}, attempts {u.Attempts}: {u.LastError ?? "not fetched yet (ERP window ended before this unit)"}", "FyRefresh");
+        }
+        catch (Exception ex) { _logger.LogDebug("FY audit skipped: {msg}", ex.Message); }
     }
 
     private sealed record TblInfo(string Name, Func<string, string> Col);

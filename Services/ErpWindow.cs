@@ -46,6 +46,16 @@ public static class ErpWindow
         return null;
     }
 
+    // Start (UTC) of the window that is open at nowUtc; null = none open (or no windows configured).
+    public static DateTime? CurrentWindowStartUtc(IConfiguration config, DateTime nowUtc)
+    {
+        var nowIst = nowUtc + IstOffset;
+        foreach (var w in Parse(config))
+            if (nowIst.TimeOfDay >= w.StartIst && nowIst.TimeOfDay < w.EndIst)
+                return nowIst.Date + w.StartIst - IstOffset;
+        return null;
+    }
+
     public static bool IsOpen(IConfiguration config, DateTime nowUtc) => CurrentWindowEndUtc(config, nowUtc) != null;
 
     // Start (UTC) of the next window after nowUtc (for log messages).

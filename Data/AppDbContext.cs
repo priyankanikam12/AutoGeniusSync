@@ -591,8 +591,11 @@ public partial class AppDbContext : DbContext
             .HasFilter("[UniqueKey] IS NOT NULL")
             .HasDatabaseName("UX_DMS_JobReport_UniqueKey");
 
+            // unique once Data/Sql/08_JobReport_RemoveDuplicates.sql has run (CogximUniqueKey = Cogxim key + DealerCode)
             entity.HasIndex(e => e.CogximUniqueKey)
-            .HasDatabaseName("IX_DMS_JobReport_CogximUniqueKey");
+            .IsUnique()
+            .HasFilter("[CogximUniqueKey] IS NOT NULL")
+            .HasDatabaseName("UQ_DMS_JobReport_CogximUniqueKey");
         });
 
         modelBuilder.Entity<DmsProforma>(e =>

@@ -91,8 +91,8 @@ public class NightlyReloadRunner
         var todayStartUtc = nowIst.Date - new TimeSpan(5, 30, 0);
 
         var last = await db.DmsFyRefreshStates.AsNoTracking().OrderByDescending(x => x.Id).FirstOrDefaultAsync(ct);
-        if (last != null && last.RunDate == today && last.Status == "Completed")
-            return new CatchUpDecision(false, "today's current-FY refresh is completed");
+        if (DataSyncService.IsRunDoneForNow(_config, last, today))
+            return new CatchUpDecision(false, "today's current-FY refresh is completed (for this ERP window)");
 
         var logs = await db.DmsSyncLogs.AsNoTracking()
             .Where(l => l.SyncType == "FyRefresh" && l.StartedAt >= todayStartUtc)
@@ -271,7 +271,9 @@ public class NightlyReloadRunner
             return false;
 
         var startedUtc = DateTime.UtcNow;
+        SyncAudit.BeginRun(mode, trigger);   // audit rows of this run share one RunKey
         await MarkStaleRunsInterruptedAsync(startedUtc);
+        try { using var asc = _scopeFactory.CreateScope(); await asc.ServiceProvider.GetRequiredService<SyncAudit>().CleanupAsync(); } catch { /* audit only */ }
         try
         {
             SetStatus(new ReloadStatus(true, trigger, startedUtc, null, "Running", null, 0, 0, mode));

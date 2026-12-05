@@ -13,6 +13,7 @@ public partial class DataSyncService
     private readonly ErpApiService _erpApi;
     private readonly IConfiguration _config;
     private readonly ILogger<DataSyncService> _logger;
+    private readonly SyncAudit? _audit;
 
     private const int SaveBatchSize = 500;
 
@@ -20,12 +21,14 @@ public partial class DataSyncService
         IServiceScopeFactory scopeFactory,
         ErpApiService erpApi,
         IConfiguration config,
-        ILogger<DataSyncService> logger)
+        ILogger<DataSyncService> logger,
+        SyncAudit? audit = null)
     {
         _scopeFactory = scopeFactory;
         _erpApi = erpApi;
         _config = config;
         _logger = logger;
+        _audit = audit;
     }
 
     private List<string> GetConfiguredShadowfaxDealerCodes()

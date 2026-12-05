@@ -279,6 +279,24 @@ public class NightlyReloadController : ControllerBase
     }
 
     // GET /api/admin/reload/fy — last current-FY refresh runs and unit progress per table.
+    // GET api/admin/reload/audit?api=ServiceHistory&status=Failed&dealer=CUS0967&date=2026-12-05&runKey=...&top=200
+    // DMS_SyncAuditLog: every ERP call (rows fetched / saved, error), table summaries, skipped dealer-dates, Cogxim pushes.
+    [HttpGet("audit")]
+    public async Task<IActionResult> Audit([FromQuery] string? api, [FromQuery] string? status, [FromQuery] string? dealer,
+                                           [FromQuery] DateOnly? date, [FromQuery] string? runKey, [FromQuery] int top = 200)
+    {
+        var audit = HttpContext.RequestServices.GetRequiredService<SyncAudit>();
+        try
+        {
+            var norm = api == null ? null : api.Equals("JobReport", StringComparison.OrdinalIgnoreCase) ? "JobReport" : (AutoGeniusSync.Models.SyncApi.Normalize(api) ?? api);
+            return Ok(await audit.QueryAsync(norm, status, dealer, date, runKey, top, HttpContext.RequestAborted));
+        }
+        catch (Exception ex)
+        {
+            return StatusCode(500, new { error = "Audit table not readable — run Data/Sql/06_SyncAuditLog.sql. " + ex.Message });
+        }
+    }
+
     [HttpGet("fy")]
     public async Task<IActionResult> FyStatus([FromHeader(Name = "X-API-Key")] string? apiKey)
     {
