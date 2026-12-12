@@ -60,8 +60,10 @@ public class NightlyReloadRunner
         using var scope = _scopeFactory.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
         var today = DateOnly.FromDateTime(nowIst);
-        return await db.DmsFyRefreshStates.AsNoTracking()
-            .AnyAsync(x => x.RunDate == today && x.Status == "Completed", ct);
+        // same rule as the FY scheduler: with ERP windows + IncludeToday, a run completed in the MORNING window
+        // does not count in the EVENING window (the FY refresh runs first there; previous years only afterwards)
+        var last = await db.DmsFyRefreshStates.AsNoTracking().OrderByDescending(x => x.Id).FirstOrDefaultAsync(ct);
+        return DataSyncService.IsRunDoneForNow(_config, last, today);
     }
 
     // erpDeadlineUtc: stop starting new ERP calls at this time (end of the ERP window). null = the end of the

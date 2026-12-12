@@ -21,6 +21,16 @@ GROUP BY UniqueKey HAVING COUNT(*) > 1 ORDER BY Rows_ DESC;
 GO
 
 -- ---------- 2+3) BACKUP AND DELETE ----------
+-- SAFETY: 07 must have run first. With plain Cogxim keys, two DIFFERENT dealers' job cards could share a key
+-- and one would be deleted by mistake — so this stops if any key is not yet "Cogxim key + DealerCode".
+IF EXISTS (SELECT 1 FROM dbo.DMS_JobReport
+           WHERE CogximUniqueKey IS NOT NULL AND DealerCode IS NOT NULL AND LTRIM(RTRIM(DealerCode)) <> ''
+             AND CogximUniqueKey NOT LIKE '%' + LTRIM(RTRIM(DealerCode)))
+BEGIN
+    RAISERROR('STOP: run 07_JobReport_CogximKey_Dealer.sql first (some CogximUniqueKey values have no DealerCode suffix).', 16, 1);
+    SET NOEXEC ON;   -- nothing below runs
+END
+GO
 SET XACT_ABORT ON;
 BEGIN TRANSACTION;
 
@@ -63,3 +73,5 @@ GO
 -- ---------- CHECK (both must return 0 rows) ----------
 SELECT CogximUniqueKey, COUNT(*) FROM dbo.DMS_JobReport WHERE CogximUniqueKey IS NOT NULL GROUP BY CogximUniqueKey HAVING COUNT(*) > 1;
 SELECT UniqueKey, COUNT(*)       FROM dbo.DMS_JobReport WHERE UniqueKey IS NOT NULL       GROUP BY UniqueKey       HAVING COUNT(*) > 1;
+GO
+SET NOEXEC OFF;

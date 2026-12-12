@@ -318,6 +318,7 @@ public partial class DataSyncService
                 .ExecuteUpdateAsync(x => x.SetProperty(c => c.Status, SyncCheckpointStatus.Pending)
                                           .SetProperty(c => c.Attempts, 0), ct);
             if (reset > 0) _logger.LogInformation("FY refresh — {n} unfinished/failed unit(s) queued again.", reset);
+            await ReplanWholeRangeApisAsync(db, last, today, progress, ct);
             await RefreshEveryWindowApisAsync(db, last, today, progress, ct);
             return last;
         }
@@ -403,6 +404,39 @@ CREATE INDEX [IX_FyStage_Key] ON {t.Stage} ([UniqueKey]);";
         _logger.LogInformation("FY refresh {from:dd.MM.yyyy}–{to:dd.MM.yyyy}: {n} ERP unit(s) planned ({d} dealers; all-dealer per-day APIs: {pd}).",
             state.FyStart, state.ToDate, units.Count, dealers.Count, perDayApis.Count == 0 ? "none" : string.Join(",", perDayApis));
         return state;
+    }
+
+    // A run planned with month-wise units (e.g. before FyRefresh:WholeRangeUnitApis was extended) is switched to
+    // ONE unit per dealer for tables not replaced yet — 527 ERP calls instead of 1054+, so it fits the ERP windows.
+    private async Task ReplanWholeRangeApisAsync(AppDbContext db, DmsFyRefreshState state, DateOnly today,
+                                                 Func<string, Task> progress, CancellationToken ct)
+    {
+        var whole = CfgApis("FyRefresh:WholeRangeUnitApis");
+        var swapped = (state.SwappedTables ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries).ToHashSet();
+        List<string>? dealers = null;
+        foreach (var api in FyApiOrder.Where(a => whole.Contains(a) && !swapped.Contains(a)))
+        {
+            var perDealer = await db.DmsSyncCheckpoints.AsNoTracking()
+                .Where(c => c.ApiName == FyApiPrefix + api && c.DealerCode != "")
+                .GroupBy(c => c.DealerCode).Select(g => g.Count()).ToListAsync(ct);
+            if (perDealer.Count == 0 || perDealer.Max() <= 1) continue;    // already one unit per dealer
+
+            var toDate = IncludeToday ? today : today.AddDays(-1);
+            var tStart = TableRangeStart(api, toDate);
+            await progress($"{api}: switching to one ERP call per dealer ({tStart:dd.MM.yyyy}–{toDate:dd.MM.yyyy})");
+            dealers ??= await GetSyncDealerCodesAsync(ct);
+            var t = GetFyTable(db, api);
+#pragma warning disable EF1002 // name comes from the EF model
+            await db.Database.ExecuteSqlRawAsync($"TRUNCATE TABLE {t.Stage};", ct);
+#pragma warning restore EF1002
+            await db.DmsSyncCheckpoints.Where(c => c.ApiName == FyApiPrefix + api).ExecuteDeleteAsync(ct);
+            var now = DateTime.UtcNow;
+            var units = dealers.Select(d => NewUnit(api, d, tStart, toDate, now)).ToList();
+            db.DmsSyncCheckpoints.AddRange(units);
+            await db.SaveChangesAsync(ct);
+            foreach (var u in units) db.Entry(u).State = EntityState.Detached;
+            _logger.LogInformation("FY refresh — {api}: re-planned as {n} dealer unit(s) {from:dd.MM.yyyy}–{to:dd.MM.yyyy}.", api, units.Count, tStart, toDate);
+        }
     }
 
     // FyRefresh:EveryWindowApis (e.g. ["ServiceHistory"]): these tables are fetched and replaced again in EVERY ERP

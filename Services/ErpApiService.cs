@@ -1399,7 +1399,10 @@ public class ErpApiService
                 if (result?.Valid != true)
                 {
                     var desc = Trunc(result?.Description ?? "(no description)", 200);
-                    _logger.LogWarning("ERP replied Valid=false for {url}: {desc}", url, desc);
+                    if (LooksLikeNoData(result?.Description))
+                        _logger.LogDebug("ERP: no data for {url} ({desc})", url, desc);   // normal: dealer without rows in the range
+                    else
+                        _logger.LogWarning("ERP replied Valid=false for {url}: {desc}", url, desc);
                     if (LooksLikeWindowClosed(result?.Description))
                         throw new ErpWindowClosedException($"ERP time window closed ('{desc}') — {url}");
                     if (LooksLikeAuthRefusal(result?.Description))

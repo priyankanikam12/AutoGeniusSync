@@ -138,27 +138,30 @@ public class JobReportController : ControllerBase
 
     // True when the incoming record carries exactly what is stored already (header fields + complaints) —
     // then the row is NOT updated and no audit entry is added.
+    // "Same as stored?" — a field Cogxim did NOT send (null) counts as unchanged (it never wipes stored data,
+    // see ApplyJobReport); an empty string "" is a real value (clears the field).
     private static bool SameContent(DmsJobReport row, DmsJobReport incoming)
     {
-        static bool Eq(string? a, string? b) => string.Equals(a?.Trim() ?? "", b?.Trim() ?? "", StringComparison.Ordinal);
+        static bool Eq(string? a, string? b) => b == null || string.Equals(a?.Trim() ?? "", b.Trim(), StringComparison.Ordinal);
+        static bool EqD(DateOnly? a, DateOnly? b) => b == null || a == b;
         if (!(Eq(row.DealerName, incoming.DealerName) && Eq(row.DealerCode, incoming.DealerCode) && Eq(row.DealerLocation, incoming.DealerLocation)
-              && Eq(row.City, incoming.City) && Eq(row.State, incoming.State) && Eq(row.JobNo, incoming.JobNo) && row.JobDate == incoming.JobDate
+              && Eq(row.City, incoming.City) && Eq(row.State, incoming.State) && Eq(row.JobNo, incoming.JobNo) && EqD(row.JobDate, incoming.JobDate)
               && Eq(row.JobType, incoming.JobType) && Eq(row.ServiceHead, incoming.ServiceHead) && Eq(row.ServiceType, incoming.ServiceType)
               && Eq(row.Kms, incoming.Kms) && Eq(row.CustomerName, incoming.CustomerName) && Eq(row.MobileNo, incoming.MobileNo)
               && Eq(row.ChassisNo, incoming.ChassisNo) && Eq(row.RegNo, incoming.RegNo) && Eq(row.EngineNo, incoming.EngineNo)
-              && Eq(row.ItemName, incoming.ItemName) && Eq(row.CustomerVoice, incoming.CustomerVoice) && Eq(row.ComplaintCode, incoming.ComplaintCode)
+              && Eq(row.ItemName, incoming.ItemName)
               && Eq(row.Observation, incoming.Observation) && Eq(row.SupervisorComment, incoming.SupervisorComment) && Eq(row.JobStatus, incoming.JobStatus)
               && Eq(row.BatteryNo, incoming.BatteryNo) && Eq(row.BrandName, incoming.BrandName) && Eq(row.ChargerNo, incoming.ChargerNo)
-              && row.SaleDate == incoming.SaleDate && Eq(row.Supervisor, incoming.Supervisor) && Eq(row.Technician, incoming.Technician)
-              && row.JobEndDate == incoming.JobEndDate && Eq(row.CreatedThrough, incoming.CreatedThrough)
-              && (incoming.VehicleType == null || Eq(row.VehicleType, incoming.VehicleType))
-              && (incoming.CogximUniqueKey == null || Eq(row.CogximUniqueKey, incoming.CogximUniqueKey))))
+              && EqD(row.SaleDate, incoming.SaleDate) && Eq(row.Supervisor, incoming.Supervisor) && Eq(row.Technician, incoming.Technician)
+              && EqD(row.JobEndDate, incoming.JobEndDate) && Eq(row.CreatedThrough, incoming.CreatedThrough)
+              && Eq(row.VehicleType, incoming.VehicleType) && Eq(row.CogximUniqueKey, incoming.CogximUniqueKey)))
             return false;
 
+        if (incoming.Complaints.Count == 0) return true;            // complaints not sent → stored ones kept
         if (row.Complaints.Count != incoming.Complaints.Count) return false;
         var a = row.Complaints.OrderBy(c => c.Id).ToList();
         for (int i = 0; i < a.Count; i++)
-            if (!Eq(a[i].CustomerVoice, incoming.Complaints[i].CustomerVoice) || !Eq(a[i].ComplaintCode, incoming.Complaints[i].ComplaintCode))
+            if (!Eq(a[i].CustomerVoice, incoming.Complaints[i].CustomerVoice ?? "") || !Eq(a[i].ComplaintCode, incoming.Complaints[i].ComplaintCode ?? ""))
                 return false;
         return true;
     }
@@ -966,6 +969,19 @@ public class JobReportController : ControllerBase
         }
 
         var warnings = new List<string>();
+        var failedEarly = new List<(string Key, string Error)>();
+        // A record without DealerCode / JobNo / a valid JobDate cannot be identified — it is rejected ALONE
+        // (reported in Failed) instead of failing the whole batch or being stored with a broken key.
+        records = records.Where(r =>
+        {
+            var miss = new List<string>();
+            if (string.IsNullOrWhiteSpace(r.DealerCode)) miss.Add("DealerCode");
+            if (string.IsNullOrWhiteSpace(r.JobNo)) miss.Add("JobNo");
+            if (r.JobDate == null) miss.Add("JobDate (missing or not a date)");
+            if (miss.Count == 0) return true;
+            failedEarly.Add((r.CogximUniqueKey ?? $"{r.DealerCode}/{r.JobNo}", "invalid record — missing " + string.Join(", ", miss)));
+            return false;
+        }).ToList();
         // Same job card twice in ONE payload → the last one wins (by Cogxim key, else by our key).
         var deduped = records.GroupBy(r => r.CogximUniqueKey ?? ("UK:" + r.UniqueKey), StringComparer.OrdinalIgnoreCase)
                              .Select(g =>
@@ -973,11 +989,17 @@ public class JobReportController : ControllerBase
                                  if (g.Count() > 1) warnings.Add($"Payload has job card {g.Key} {g.Count()} times — only the last one used");
                                  return g.Last();
                              })
-                             .GroupBy(r => r.UniqueKey).Select(g => g.Last()).ToList();
+                             .GroupBy(r => r.UniqueKey).Select(g =>
+                             {
+                                 if (g.Count() > 1)
+                                     warnings.Add($"Payload has {g.Count()} job cards with the same DealerCode+JobNo+JobDate+ChassisNo ({g.Key}) but different Cogxim keys "
+                                                  + $"({string.Join(", ", g.Select(x => x.CogximUniqueKey))}) — only the last one used");
+                                 return g.Last();
+                             }).ToList();
 
         int inserted = 0, updated = 0;
         var unchangedKeys = new List<string>();
-        var failed = new List<(string Key, string Error)>();
+        var failed = new List<(string Key, string Error)>(failedEarly);
 
         foreach (var chunk in deduped.Chunk(BatchSize))
         {
@@ -1095,26 +1117,30 @@ public class JobReportController : ControllerBase
         };
     }
 
+    // Live Cogxim pushes: a field that is NOT sent (null) keeps the stored value — a status-only / partial push
+    // can no longer wipe customer, chassis, complaints etc. Send "" to really clear a text field.
     private static void ApplyJobReport(DmsJobReport row, JobReportRecordDto r)
     {
-        row.DealerName = r.DealerName; row.DealerCode = r.DealerCode; row.DealerLocation = r.DealerLocation;
-        row.City = r.City; row.State = r.State; row.JobNo = r.JobNo; row.JobDate = r.JobDate; row.JobType = r.JobType;
-        row.ServiceHead = r.ServiceHead; row.ServiceType = r.ServiceType; row.Kms = r.Kms; row.CustomerName = r.CustomerName;
-        row.MobileNo = r.MobileNo; row.ChassisNo = r.ChassisNo; row.RegNo = r.RegNo; row.EngineNo = r.EngineNo;
-        row.ItemName = r.ItemName;
-        row.Observation = r.Observation; row.SupervisorComment = r.SupervisorComment; row.JobStatus = r.JobStatus;
-        row.BatteryNo = r.BatteryNo; row.BrandName = r.BrandName; row.ChargerNo = r.ChargerNo; row.SaleDate = r.SaleDate;
-        row.Supervisor = r.Supervisor; row.Technician = r.Technician; row.JobEndDate = r.JobEndDate;
-        row.CreatedThrough = r.CreatedThrough;
-        if (r.CogximUniqueKey != null) row.CogximUniqueKey = r.CogximUniqueKey;   // never wipe a stored id with "not sent"
-        if (r.VehicleType != null) row.VehicleType = r.VehicleType;
+        static void S(string? v, Action<string?> set) { if (v != null) set(v); }
+        static void D(DateOnly? v, Action<DateOnly?> set) { if (v != null) set(v); }
+        S(r.DealerName, v => row.DealerName = v); S(r.DealerCode, v => row.DealerCode = v); S(r.DealerLocation, v => row.DealerLocation = v);
+        S(r.City, v => row.City = v); S(r.State, v => row.State = v); S(r.JobNo, v => row.JobNo = v); D(r.JobDate, v => row.JobDate = v);
+        S(r.JobType, v => row.JobType = v); S(r.ServiceHead, v => row.ServiceHead = v); S(r.ServiceType, v => row.ServiceType = v);
+        S(r.Kms, v => row.Kms = v); S(r.CustomerName, v => row.CustomerName = v); S(r.MobileNo, v => row.MobileNo = v);
+        S(r.ChassisNo, v => row.ChassisNo = v); S(r.RegNo, v => row.RegNo = v); S(r.EngineNo, v => row.EngineNo = v);
+        S(r.ItemName, v => row.ItemName = v);
+        S(r.Observation, v => row.Observation = v); S(r.SupervisorComment, v => row.SupervisorComment = v); S(r.JobStatus, v => row.JobStatus = v);
+        S(r.BatteryNo, v => row.BatteryNo = v); S(r.BrandName, v => row.BrandName = v); S(r.ChargerNo, v => row.ChargerNo = v);
+        D(r.SaleDate, v => row.SaleDate = v); S(r.Supervisor, v => row.Supervisor = v); S(r.Technician, v => row.Technician = v);
+        D(r.JobEndDate, v => row.JobEndDate = v); S(r.CreatedThrough, v => row.CreatedThrough = v);
+        S(r.CogximUniqueKey, v => row.CogximUniqueKey = v); S(r.VehicleType, v => row.VehicleType = v);
 
-        // Replace complaints wholesale — simplest correct semantics for an upsert:
-        // whatever the caller sends is now the full set of complaints for this job card.
+        // Complaints: replaced only when this push carries complaints; a push without them keeps the stored ones.
         var complaints = BuildComplaints(r.Complaints, r.CustomerVoice, r.ComplaintCode);
+        if (complaints.Count == 0) return;
         row.Complaints.Clear();
         foreach (var c in complaints) row.Complaints.Add(c);
-        row.CustomerVoice = complaints.Count > 0 ? complaints[0].CustomerVoice : r.CustomerVoice;
-        row.ComplaintCode = complaints.Count > 0 ? complaints[0].ComplaintCode : r.ComplaintCode;
+        row.CustomerVoice = complaints[0].CustomerVoice;
+        row.ComplaintCode = complaints[0].ComplaintCode;
     }
 }

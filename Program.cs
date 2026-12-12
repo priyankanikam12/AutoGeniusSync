@@ -90,9 +90,34 @@ builder.Services.AddHostedService<SyncHostedService>();
 // missed back-reference elsewhere in the app degrades to "loop member
 // omitted" instead of a hard 500 — it does not replace fixing the model,
 // just prevents this exact class of bug from taking an endpoint down again.
-builder.Services.AddControllers().AddNewtonsoftJson(options =>
+builder.Services.AddControllers()
+.ConfigureApiBehaviorOptions(o =>
+{
+    // A request rejected by model binding (400) was invisible before — e.g. a Cogxim job-card batch with a
+    // value that cannot be read. Now every such 400 is logged (and written to DMS_SyncAuditLog for /api/jobreport).
+    var defaultFactory = o.InvalidModelStateResponseFactory;
+    o.InvalidModelStateResponseFactory = ctx =>
+    {
+        var errors = ctx.ModelState.Where(kv => kv.Value?.Errors.Count > 0)
+            .Select(kv => $"{kv.Key}: {string.Join(" / ", kv.Value!.Errors.Select(e => e.ErrorMessage.Length > 0 ? e.ErrorMessage : e.Exception?.Message))}")
+            .Take(20).ToList();
+        var path = ctx.HttpContext.Request.Path.Value ?? "";
+        var log = ctx.HttpContext.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("RequestValidation");
+        log.LogWarning("400 — request to {method} {path} rejected: {errors}", ctx.HttpContext.Request.Method, path, string.Join(" | ", errors));
+        if (path.Contains("jobreport", StringComparison.OrdinalIgnoreCase))
+        {
+            var audit = ctx.HttpContext.RequestServices.GetService<AutoGeniusSync.Services.SyncAudit>();
+            _ = audit?.LogAsync("JobReport", "cogxim-push", null, null, null, "Rejected400", 0, 0, 0,
+                $"{ctx.HttpContext.Request.Method} {path}: " + string.Join(" | ", errors), "CogximPush");
+        }
+        return defaultFactory(ctx);
+    };
+})
+.AddNewtonsoftJson(options =>
 {
     options.SerializerSettings.ReferenceLoopHandling = Newtonsoft.Json.ReferenceLoopHandling.Ignore;
+    // DateOnly from any date format Cogxim / uploads send (see NewtonsoftDateOnlyConverter)
+    options.SerializerSettings.Converters.Add(new AutoGeniusSync.Json.NewtonsoftDateOnlyConverter());
 });
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen(c =>
