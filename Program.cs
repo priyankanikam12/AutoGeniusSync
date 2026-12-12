@@ -90,6 +90,8 @@ builder.Services.AddHostedService<SyncHostedService>();
 // missed back-reference elsewhere in the app degrades to "loop member
 // omitted" instead of a hard 500 — it does not replace fixing the model,
 // just prevents this exact class of bug from taking an endpoint down again.
+// IIS in-process: allow large Cogxim / upload payloads (default 30 MB). Must match web.config maxAllowedContentLength.
+builder.Services.Configure<Microsoft.AspNetCore.Builder.IISServerOptions>(o => o.MaxRequestBodySize = 104_857_600);
 builder.Services.AddControllers()
 .ConfigureApiBehaviorOptions(o =>
 {
