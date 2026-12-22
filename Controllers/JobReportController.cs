@@ -856,6 +856,7 @@ public class JobReportController : ControllerBase
         _logger.LogInformation("JobReport bulk (POST): {ins} inserted, {upd} updated, {unc} unchanged, {fail} failed",
             r.Inserted, r.Updated, r.UnchangedKeys.Count, r.Failed.Count);
         await AuditPushAsync("POST", records, r);
+        await CloseFromRepairBillsAsync(records);
 
         if (r.Failed.Count > 0)
             return Ok(new { Inserted = r.Inserted, Updated = r.Updated, SkippedDuplicates = r.UnchangedKeys.Count, SkippedKeys = r.UnchangedKeys,
@@ -880,6 +881,7 @@ public class JobReportController : ControllerBase
         _logger.LogInformation("JobReport bulk upsert: {ins} inserted, {upd} updated, {unc} unchanged, {fail} failed",
             r.Inserted, r.Updated, r.UnchangedKeys.Count, r.Failed.Count);
         await AuditPushAsync("PUT", records, r);
+        await CloseFromRepairBillsAsync(records);
 
         if (r.Failed.Count > 0)
             return Ok(new { Inserted = r.Inserted, Updated = r.Updated, Unchanged = r.UnchangedKeys.Count,
@@ -911,6 +913,53 @@ public class JobReportController : ControllerBase
                 records.Count, r.Inserted + r.Updated + r.UnchangedKeys.Count, 0, msg, "CogximPush");
         }
         catch (Exception ex) { _logger.LogDebug("JobReport push audit skipped: {msg}", ex.Message); }
+    }
+
+    // A job card already closed (by Cogxim or from its Repair Bill) is NOT reopened by a later push that still
+    // says "Open" (Cogxim re-sends stale job cards). JobReport:KeepClosedOnOpenPush = false switches this off.
+    private void KeepClosedStatus(DmsJobReport row, JobReportRecordDto r)
+    {
+        if (!_config.GetValue("JobReport:KeepClosedOnOpenPush", true) || r.JobStatus == null) return;
+        var closed = AutoGeniusSync.Services.JobStatusFromRepairBill.ClosedStatus(_config);
+        var open = AutoGeniusSync.Services.JobStatusFromRepairBill.OpenStatuses(_config);
+        if (string.Equals(row.JobStatus?.Trim(), closed, StringComparison.OrdinalIgnoreCase)
+            && open.Any(o => string.Equals(o.Trim(), r.JobStatus.Trim(), StringComparison.OrdinalIgnoreCase)))
+        {
+            r.JobStatus = null;      // keep stored status
+            r.JobEndDate = null;     // and its end date
+        }
+    }
+
+    // Live: after a push, close the pushed job cards that already have a Repair Bill (never fails the push).
+    private async Task CloseFromRepairBillsAsync(List<JobReportRecordDto> records)
+    {
+        try
+        {
+            await AutoGeniusSync.Services.JobStatusFromRepairBill.ApplyAsync(_db, _config, _logger,
+                records.Select(x => x.ChassisNo), null, null, dryRun: false, HttpContext?.RequestAborted ?? default);
+        }
+        catch (Exception ex) { _logger.LogWarning("JobReport close-from-repair-bill skipped: {msg}", ex.Message); }
+    }
+
+    // POST api/jobreport/status-from-repairbills?dryRun=true&from=2020-01-01&to=2026-12-31
+    // Updates OLD job cards: status → JobReport:ClosedStatus and JobEndDate → Repair Bill InvoiceDate.
+    // dryRun=true (default) changes nothing and lists what WOULD change (first 500 rows + totals).
+    [HttpPost("status-from-repairbills")]
+    public async Task<IActionResult> StatusFromRepairBills([FromHeader(Name = "X-API-Key")] string? apiKey,
+        [FromQuery] bool dryRun = true, [FromQuery] DateOnly? from = null, [FromQuery] DateOnly? to = null)
+    {
+        if (!IsValidApiKey(apiKey))
+            return Unauthorized(new { error = "Invalid or missing API key." });
+        var r = await AutoGeniusSync.Services.JobStatusFromRepairBill.ApplyAsync(_db, _config, _logger, null, from, to, dryRun,
+            HttpContext.RequestAborted);
+        if (r.Error != null) return StatusCode(500, new { error = r.Error });
+        return Ok(new
+        {
+            DryRun = dryRun,
+            ClosedStatus = AutoGeniusSync.Services.JobStatusFromRepairBill.ClosedStatus(_config),
+            JobCards = r.Updated, MatchedByJobId = r.Tier1, MatchedByChassisAndDate = r.Tier2,
+            Rows = dryRun ? r.Rows : null
+        });
     }
 
     private sealed record UpsertOutcome(int Inserted, int Updated, List<string> UnchangedKeys, List<(string Key, string Error)> Failed,
@@ -1010,6 +1059,7 @@ public class JobReportController : ControllerBase
             foreach (var r in chunk)
             {
                 var row = FindMatch(r, existing, chunkWarnings);
+                if (row != null) KeepClosedStatus(row, r);
                 if (row != null)
                 {
                     if (row.UniqueKey == r.UniqueKey && SameContent(row, MapJobReport(r))) { chunkUnchanged.Add(r.UniqueKey!); continue; }
@@ -1051,6 +1101,7 @@ public class JobReportController : ControllerBase
                     {
                         var cands = await LoadCandidatesAsync(new[] { r });
                         var row = FindMatch(r, cands, warnings);
+                        if (row != null) KeepClosedStatus(row, r);
                         if (row != null)
                         {
                             if (row.UniqueKey == r.UniqueKey && SameContent(row, MapJobReport(r))) { unchangedKeys.Add(r.UniqueKey!); continue; }

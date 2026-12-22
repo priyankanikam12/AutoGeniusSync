@@ -52,6 +52,7 @@ public class MaterialTransfersController : ControllerBase
         };
 
         array.Add(entry);
+        while (array.Count > 50) array.RemoveAt(0);   // keep the last 50 changes only (live re-pushes)
         return array.ToJsonString();
     }
 
@@ -156,9 +157,16 @@ public class MaterialTransfersController : ControllerBase
         return Ok(summary);
     }
 
-    // POST /api/materialtransfers/bulk — insert-only, skip documents whose UniqueKey already exists
+    // POST and PUT /api/materialtransfers/bulk — LIVE UPSERT (same behaviour for both): new documents are
+    // inserted; for existing ones the header is updated and Items/LabourLines are replaced with what Cogxim
+    // sends now. Before, POST skipped existing documents, so later changes never reached the database.
     [HttpPost("bulk")]
-    public async Task<IActionResult> BulkInsert([FromBody] List<MaterialTransferRecordDto> records)
+    public Task<IActionResult> BulkInsert([FromBody] List<MaterialTransferRecordDto> records) => UpsertAsync(records);
+
+    [HttpPut("bulk")]
+    public Task<IActionResult> BulkUpsert([FromBody] List<MaterialTransferRecordDto> records) => UpsertAsync(records);
+
+    private async Task<IActionResult> UpsertAsync(List<MaterialTransferRecordDto> records)
     {
         if (records is null || records.Count == 0)
             return BadRequest(new { error = "Payload must be a non-empty array of records." });
@@ -167,82 +175,89 @@ public class MaterialTransfersController : ControllerBase
         var deduped = mapped.GroupBy(m => m.Entity.UniqueKey).Select(g => g.Last()).ToList();
         var keys = deduped.Select(m => m.Entity.UniqueKey!).ToList();
 
-        var existingKeys = (await _db.DmsMaterialTransfers
-            .Where(x => x.UniqueKey != null && keys.Contains(x.UniqueKey))
-            .Select(x => x.UniqueKey!)
-            .ToListAsync()).ToHashSet();
-
-        var toInsert = new List<DmsMaterialTransfer>();
-        var skipped = new List<string>();
-
-        foreach (var m in deduped)
+        int inserted = 0, updated = 0, unchanged = 0;
+        var failed = new List<string>();
+        try
         {
-            if (existingKeys.Contains(m.Entity.UniqueKey!)) { skipped.Add(m.Entity.UniqueKey!); continue; }
-
-            m.Entity.Action = AppendActionLog(null, "BULK_INSERT", m.Dto);
-            toInsert.Add(m.Entity);
+            var existing = await _db.DmsMaterialTransfers
+                .Where(x => x.UniqueKey != null && keys.Contains(x.UniqueKey))
+                .Include(x => x.Items).ThenInclude(i => i.LabourLines)
+                .ToListAsync();
+            var existingLookup = existing.GroupBy(x => x.UniqueKey!).ToDictionary(g => g.Key, g => g.First());
+            foreach (var m in deduped)
+            {
+                if (existingLookup.TryGetValue(m.Entity.UniqueKey!, out var current))
+                {
+                    if (SameAsLastPush(current, m.Dto)) { unchanged++; continue; }
+                    Replace(current, m.Entity, m.Dto); updated++;
+                }
+                else { m.Entity.Action = AppendActionLog(null, "BULK_INSERT", m.Dto); _db.DmsMaterialTransfers.Add(m.Entity); inserted++; }
+            }
+            await _db.SaveChangesAsync();
         }
+        catch (DbUpdateException)
+        {
+            // e.g. the same document inserted at the same moment by a parallel push → one by one;
+            // an insert that collides becomes an update.
+            _db.ChangeTracker.Clear();
+            inserted = 0; updated = 0; unchanged = 0;
+            foreach (var m in deduped)
+            {
+                try
+                {
+                    var current = await _db.DmsMaterialTransfers
+                        .Include(x => x.Items).ThenInclude(i => i.LabourLines)
+                        .FirstOrDefaultAsync(x => x.UniqueKey == m.Entity.UniqueKey);
+                    if (current != null && SameAsLastPush(current, m.Dto)) { unchanged++; continue; }
+                    if (current != null) { Replace(current, m.Entity, m.Dto); updated++; }
+                    else { m.Entity.Action = AppendActionLog(null, "BULK_INSERT", m.Dto); _db.DmsMaterialTransfers.Add(m.Entity); inserted++; }
+                    await _db.SaveChangesAsync();
+                }
+                catch (DbUpdateException ex)
+                {
+                    failed.Add($"{m.Entity.UniqueKey}: {(ex.InnerException?.Message ?? ex.Message)}");
+                }
+                finally { _db.ChangeTracker.Clear(); }
+            }
+        }
+        finally { _db.ChangeTracker.Clear(); }
 
-        if (toInsert.Count > 0) { await _db.DmsMaterialTransfers.AddRangeAsync(toInsert); await _db.SaveChangesAsync(); }
-        return Ok(new { Inserted = toInsert.Count, SkippedDuplicates = skipped.Count, SkippedKeys = skipped });
+        if (failed.Count > 0)
+            return Ok(new { Inserted = inserted, Updated = updated, Unchanged = unchanged, SkippedDuplicates = unchanged, Failed = failed.Count, Errors = failed });
+        return Ok(new { Inserted = inserted, Updated = updated, Unchanged = unchanged, SkippedDuplicates = unchanged });
     }
 
-    // PUT /api/materialtransfers/bulk — insert new, and for existing documents replace
-    // the header fields + entirely replace the Items/LabourLines collections (a material
-    // transfer's line items are the source of truth from the sender each time, not
-    // something we merge field-by-field).
-    [HttpPut("bulk")]
-    public async Task<IActionResult> BulkUpsert([FromBody] List<MaterialTransferRecordDto> records)
+    // Identical re-send (same payload as the last one stored in Action) → no write, no new Action entry.
+    private static bool SameAsLastPush(DmsMaterialTransfer current, MaterialTransferRecordDto dto)
     {
-        if (records is null || records.Count == 0)
-            return BadRequest(new { error = "Payload must be a non-empty array of records." });
-
-        var mapped = records.Select(r => (Dto: r, Entity: MapMaterialTransfer(r))).ToList();
-        var deduped = mapped.GroupBy(m => m.Entity.UniqueKey).Select(g => g.Last()).ToList();
-        var keys = deduped.Select(m => m.Entity.UniqueKey!).ToList();
-
-        var existing = await _db.DmsMaterialTransfers
-            .Where(x => x.UniqueKey != null && keys.Contains(x.UniqueKey))
-            .Include(x => x.Items).ThenInclude(i => i.LabourLines)
-            .ToListAsync();
-        var existingLookup = existing.ToDictionary(x => x.UniqueKey!, x => x);
-
-        int inserted = 0, updated = 0;
-
-        foreach (var m in deduped)
+        try
         {
-            if (existingLookup.TryGetValue(m.Entity.UniqueKey!, out var current))
-            {
-                current.DealerName      = m.Entity.DealerName;
-                current.DealerCode      = m.Entity.DealerCode;
-                current.SourceUniqueId  = m.Entity.SourceUniqueId;
-                current.SourceJobId     = m.Entity.SourceJobId;
-                current.DocNo           = m.Entity.DocNo;
-                current.DocDate         = m.Entity.DocDate;
-                current.DocType         = m.Entity.DocType;
-                current.Location        = m.Entity.Location;
-                current.LocCode         = m.Entity.LocCode;
-                current.TechnicianName  = m.Entity.TechnicianName;
-                current.UpdatedAt       = DateTime.UtcNow;
-                current.Action          = AppendActionLog(current.Action, "BULK_UPDATE", m.Dto);
-
-                // replace children wholesale — cascade delete on the FK removes labor
-                // lines automatically when their parent item is removed here.
-                _db.DmsMaterialTransferItems.RemoveRange(current.Items);
-                current.Items = m.Entity.Items;
-
-                updated++;
-            }
-            else
-            {
-                m.Entity.Action = AppendActionLog(null, "BULK_INSERT", m.Dto);
-                _db.DmsMaterialTransfers.Add(m.Entity);
-                inserted++;
-            }
+            if (string.IsNullOrWhiteSpace(current.Action)) return false;
+            if (System.Text.Json.Nodes.JsonNode.Parse(current.Action) is not System.Text.Json.Nodes.JsonArray arr || arr.Count == 0) return false;
+            var last = arr[^1]?["payload"];
+            var now = System.Text.Json.JsonSerializer.SerializeToNode(dto);
+            return last != null && System.Text.Json.Nodes.JsonNode.DeepEquals(last, now);
         }
+        catch { return false; }
+    }
 
-        await _db.SaveChangesAsync();
-        return Ok(new { Inserted = inserted, Updated = updated });
+    private void Replace(DmsMaterialTransfer current, DmsMaterialTransfer e, MaterialTransferRecordDto dto)
+    {
+        current.DealerName      = e.DealerName;
+        current.DealerCode      = e.DealerCode;
+        current.SourceUniqueId  = e.SourceUniqueId;
+        current.SourceJobId     = e.SourceJobId;
+        current.DocNo           = e.DocNo;
+        current.DocDate         = e.DocDate;
+        current.DocType         = e.DocType;
+        current.Location        = e.Location;
+        current.LocCode         = e.LocCode;
+        current.TechnicianName  = e.TechnicianName;
+        current.UpdatedAt       = DateTime.UtcNow;
+        current.Action          = AppendActionLog(current.Action, "BULK_UPDATE", dto);
+        // replace children wholesale — cascade delete on the FK removes labour lines with their item
+        _db.DmsMaterialTransferItems.RemoveRange(current.Items);
+        current.Items = e.Items;
     }
 
     // DELETE /api/materialtransfers/5

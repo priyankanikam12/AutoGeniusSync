@@ -171,7 +171,18 @@ public partial class DataSyncService
             var swapped = (state.SwappedTables ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries).ToHashSet();
 
             // 1 ── FETCH into staging (resumable)
-            foreach (var api in FyApiOrder.Where(a => !swapped.Contains(a)))
+            // Order inside a window: the first table (ServiceHistory) first, then tables CARRIED OVER from the
+            // previous window (already partly fetched — finish them before starting fresh ones, so a table is never
+            // starved), then the rest. Without this, tables refreshed in every window could keep the last table
+            // (VehicleDispatches) waiting for days.
+            var partlyFetched = (await db.DmsSyncCheckpoints.AsNoTracking()
+                    .Where(c => c.ApiName.StartsWith(FyApiPrefix) && c.Status == SyncCheckpointStatus.Completed)
+                    .Select(c => c.ApiName).Distinct().ToListAsync(CancellationToken.None))
+                .Select(a => a.Substring(FyApiPrefix.Length)).ToHashSet();
+            var fetchOrder = FyApiOrder.Where(a => !swapped.Contains(a))
+                .OrderBy(a => a == FyApiOrder[0] ? 0 : partlyFetched.Contains(a) ? 1 : 2)
+                .ThenBy(a => Array.IndexOf(FyApiOrder, a)).ToList();
+            foreach (var api in fetchOrder)
             {
                 ct.ThrowIfCancellationRequested();
                 await Progress($"fetching {api} {state.FyStart:dd.MM.yyyy}–{state.ToDate:dd.MM.yyyy} into staging");

@@ -9,6 +9,8 @@ using AutoGeniusSync.Models;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 
 namespace AutoGeniusSync.Controllers
 {
@@ -95,9 +97,20 @@ namespace AutoGeniusSync.Controllers
             return Ok(items);
         }
 
-        // POST api/repairbill/bulk — insert-only, silently skips records whose (uniqueId, uniqueKey) already exist
+        // POST api/repairbill/bulk and PUT api/repairbill/bulk — LIVE UPSERT (same behaviour for both):
+        // new (uniqueId, uniqueKey) → inserted; existing → header + line items replaced with what Cogxim sends now.
+        // Before, POST skipped existing bills, so later changes from Cogxim never reached the database.
+        // After saving, the job cards of these bills are closed (JobStatus / JobEndDate = InvoiceDate) — see
+        // Services/JobStatusFromRepairBill.
         [HttpPost("bulk")]
-        public async Task<IActionResult> BulkInsert([FromHeader(Name = "X-API-Key")] string? apiKey, [FromBody] List<RepairBillRecordDto> records)
+        public Task<IActionResult> BulkInsert([FromHeader(Name = "X-API-Key")] string? apiKey, [FromBody] List<RepairBillRecordDto> records)
+            => UpsertEndpointAsync(apiKey, records, "POST");
+
+        [HttpPut("bulk")]
+        public Task<IActionResult> BulkUpsert([FromHeader(Name = "X-API-Key")] string? apiKey, [FromBody] List<RepairBillRecordDto> records)
+            => UpsertEndpointAsync(apiKey, records, "PUT");
+
+        private async Task<IActionResult> UpsertEndpointAsync(string? apiKey, List<RepairBillRecordDto> records, string verb)
         {
             if (!IsValidApiKey(apiKey))
                 return Unauthorized(new { error = "Invalid or missing API key." });
@@ -105,123 +118,102 @@ namespace AutoGeniusSync.Controllers
             if (records == null || records.Count == 0)
                 return BadRequest("No records supplied.");
 
-            var mapped = records.Select(r => MapToEntity(r)).ToList();
+            // same bill twice in one payload → the last one wins
+            var mapped = records.Select(r => MapToEntity(r))
+                                .GroupBy(e => e.ComputedUniqueKey).Select(g => g.Last()).ToList();
+            var keys = mapped.Select(e => e.ComputedUniqueKey).ToList();
 
-            var keys = mapped.Select(e => e.ComputedUniqueKey).Distinct().ToList();
-            var existingKeys = (await _context.RepairBills
-                .Where(p => keys.Contains(p.ComputedUniqueKey))
-                .Select(p => p.ComputedUniqueKey)
-                .ToListAsync())
-                .ToHashSet();
-
-            var toInsert = new List<DmsRepairBill>();
-            var skipped = new List<string>();
-
-            foreach (var entity in mapped)
-            {
-                if (existingKeys.Contains(entity.ComputedUniqueKey))
-                {
-                    skipped.Add(entity.ComputedUniqueKey);
-                    continue;
-                }
-                toInsert.Add(entity);
-                existingKeys.Add(entity.ComputedUniqueKey); // guard against dupes within the same batch
-            }
-
-            var inserted = 0;
+            int inserted = 0, updated = 0, unchanged = 0;
+            var failed = new List<string>();
             try
             {
-                await _context.RepairBills.AddRangeAsync(toInsert);
+                var existing = await _context.RepairBills.Include(p => p.Items)
+                    .Where(p => keys.Contains(p.ComputedUniqueKey))
+                    .ToDictionaryAsync(p => p.ComputedUniqueKey);
+                foreach (var entity in mapped)
+                {
+                    if (existing.TryGetValue(entity.ComputedUniqueKey, out var current))
+                    {
+                        if (SameBill(current, entity)) { unchanged++; continue; }
+                        Replace(current, entity); updated++;
+                    }
+                    else { _context.RepairBills.Add(entity); inserted++; }
+                }
                 await _context.SaveChangesAsync();
-                inserted = toInsert.Count;
             }
             catch (DbUpdateException)
             {
+                // e.g. the same bill inserted at the same moment by a parallel push → retry one by one;
+                // an insert that collides becomes an update.
                 _context.ChangeTracker.Clear();
-                inserted = 0;
-                foreach (var entity in toInsert)
+                inserted = 0; updated = 0; unchanged = 0;
+                foreach (var entity in mapped)
                 {
                     try
                     {
-                        _context.RepairBills.Add(entity);
+                        var current = await _context.RepairBills.Include(p => p.Items)
+                            .FirstOrDefaultAsync(p => p.ComputedUniqueKey == entity.ComputedUniqueKey);
+                        if (current != null && SameBill(current, entity)) { unchanged++; continue; }
+                        if (current != null) { Replace(current, entity); updated++; }
+                        else { _context.RepairBills.Add(entity); inserted++; }
                         await _context.SaveChangesAsync();
-                        inserted++;
                     }
-                    catch (DbUpdateException)
+                    catch (DbUpdateException ex)
                     {
-                        _context.ChangeTracker.Clear();
-                        skipped.Add(entity.ComputedUniqueKey);
+                        failed.Add($"{entity.ComputedUniqueKey}: {(ex.InnerException?.Message ?? ex.Message)}");
                     }
+                    finally { _context.ChangeTracker.Clear(); }
                 }
             }
+            finally { _context.ChangeTracker.Clear(); }
 
-            return Ok(new { inserted, skipped = skipped.Count, skippedKeys = skipped });
+            // job cards of these bills → closed with the invoice date (never fails the push)
+            var closed = 0;
+            try
+            {
+                var log = HttpContext.RequestServices.GetRequiredService<ILogger<RepairBillController>>();
+                var r = await AutoGeniusSync.Services.JobStatusFromRepairBill.ApplyAsync(_context, _config, log,
+                    mapped.Select(e => e.ChassisNo), null, null, dryRun: false, HttpContext.RequestAborted);
+                closed = r.Updated;
+            }
+            catch { /* status update is best effort */ }
+
+            if (failed.Count > 0)
+                return Ok(new { inserted, updated, unchanged, skipped = unchanged, skippedKeys = Array.Empty<string>(), jobCardsClosed = closed,
+                                failed = failed.Count, errors = failed });
+            return Ok(new { inserted, updated, unchanged, skipped = unchanged, skippedKeys = Array.Empty<string>(), jobCardsClosed = closed });
         }
 
-        // PUT api/repairbill/bulk — insert new (uniqueId, uniqueKey) combinations, update existing ones (including their line items)
-        [HttpPut("bulk")]
-        public async Task<IActionResult> BulkUpsert([FromHeader(Name = "X-API-Key")] string? apiKey, [FromBody] List<RepairBillRecordDto> records)
+        // Identical re-send → no write.
+        private static bool SameBill(DmsRepairBill a, DmsRepairBill b)
         {
-            if (!IsValidApiKey(apiKey))
-                return Unauthorized(new { error = "Invalid or missing API key." });
-
-            if (records == null || records.Count == 0)
-                return BadRequest("No records supplied.");
-
-            var mapped = records.Select(r => MapToEntity(r)).ToList();
-            var keys = mapped.Select(e => e.ComputedUniqueKey).Distinct().ToList();
-
-            var existing = await _context.RepairBills
-                .Include(p => p.Items)
-                .Where(p => keys.Contains(p.ComputedUniqueKey))
-                .ToDictionaryAsync(p => p.ComputedUniqueKey);
-
-            var toInsert = new List<DmsRepairBill>();
-            var updated = 0;
-
-            foreach (var entity in mapped)
+            static bool S(string? x, string? y) => string.Equals(x?.Trim() ?? "", y?.Trim() ?? "", StringComparison.Ordinal);
+            if (!(S(a.DealerName, b.DealerName) && S(a.DealerCode, b.DealerCode) && a.UniqueKey == b.UniqueKey && a.UniqueId == b.UniqueId
+                  && a.InvoiceNo == b.InvoiceNo && a.InvoiceDate == b.InvoiceDate && S(a.Location, b.Location) && S(a.PartyName, b.PartyName)
+                  && a.BillType == b.BillType && S(a.CashType, b.CashType) && S(a.CashAccount, b.CashAccount)
+                  && S(a.RegNo, b.RegNo) && S(a.ChassisNo, b.ChassisNo)))
+                return false;
+            var x = a.Items.OrderBy(i => i.Id).ToList(); var y = b.Items.ToList();
+            if (x.Count != y.Count) return false;
+            for (int i = 0; i < x.Count; i++)
             {
-                if (existing.TryGetValue(entity.ComputedUniqueKey, out var current))
-                {
-                    ApplyHeaderFields(current, entity);
-                    _context.RepairBillItems.RemoveRange(current.Items);
-                    current.Items = entity.Items;
-                    current.UpdatedAt = DateTime.UtcNow;
-                    updated++;
-                }
-                else
-                {
-                    toInsert.Add(entity);
-                }
+                var p = x[i]; var q = y[i];
+                if (!(p.SourceItemId == q.SourceItemId && p.ItemIdno == q.ItemIdno && S(p.ItemCode, q.ItemCode) && S(p.ItemDesc, q.ItemDesc)
+                      && S(p.ItemType, q.ItemType) && p.Qty == q.Qty && p.Rate == q.Rate && S(p.IssueType, q.IssueType)
+                      && p.SgstPer == q.SgstPer && p.SgstAmount == q.SgstAmount && p.CgstPer == q.CgstPer && p.CgstAmount == q.CgstAmount
+                      && p.IgstPer == q.IgstPer && p.IgstAmount == q.IgstAmount && p.WavRate == q.WavRate && p.TotAmnt == q.TotAmnt
+                      && S(p.MtrlIssue, q.MtrlIssue)))
+                    return false;
             }
+            return true;
+        }
 
-            var inserted = 0;
-            try
-            {
-                if (toInsert.Count > 0)
-                    await _context.RepairBills.AddRangeAsync(toInsert);
-                await _context.SaveChangesAsync();
-                inserted = toInsert.Count;
-            }
-            catch (DbUpdateException)
-            {
-                _context.ChangeTracker.Clear();
-                foreach (var entity in toInsert)
-                {
-                    try
-                    {
-                        _context.RepairBills.Add(entity);
-                        await _context.SaveChangesAsync();
-                        inserted++;
-                    }
-                    catch (DbUpdateException)
-                    {
-                        _context.ChangeTracker.Clear();
-                    }
-                }
-            }
-
-            return Ok(new { inserted, updated });
+        private void Replace(DmsRepairBill current, DmsRepairBill entity)
+        {
+            ApplyHeaderFields(current, entity);
+            _context.RepairBillItems.RemoveRange(current.Items);
+            current.Items = entity.Items;
+            current.UpdatedAt = DateTime.UtcNow;
         }
 
         // DELETE api/repairbill/5
