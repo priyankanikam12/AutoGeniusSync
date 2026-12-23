@@ -7,8 +7,10 @@
 
    Which job card belongs to a bill — SAME DEALER + SAME CHASSIS always required:
      Tier 1  bill UniqueKey or UniqueId = Cogxim job-card id (CogximUniqueKey = id + DealerCode)
-     Tier 2  otherwise: latest job card of that dealer + chassis dated on/before the invoice
-             date, max 90 days before it
+     Tier 2  only for OLD job cards without a Cogxim id (CogximUniqueKey NULL): the first bill
+             of that dealer + chassis on/after the job date, max 90 days later
+   Confirmed on data 22.12.2026: bill UniqueKey = Cogxim job-card id (e.g. 91109CUS0277,
+   same chassis, same day).
    Joining on the id ALONE is wrong: CUS0288 bill UniqueId 23862 (chassis P6DSC12SPAJ001850)
    is NOT job card 23862CUS0288 (chassis P6DSVFMSPBF009390) — different vehicle.
 
@@ -47,6 +49,7 @@ c AS (   -- Tier 2: same dealer + chassis, latest job card on/before the invoice
      AND UPPER(LTRIM(RTRIM(jr.ChassisNo)))  = b.Ch
      AND jr.JobDate <= b.InvDate
      AND jr.JobDate >= DATEADD(DAY, -@maxDays, b.InvDate)
+     AND jr.CogximUniqueKey IS NULL      -- a job card WITH a Cogxim id is closed only by its own bill (Tier 1)
     WHERE NOT EXISTS (SELECT 1 FROM k WHERE k.BillId = b.BillId)
 ),
 m AS (

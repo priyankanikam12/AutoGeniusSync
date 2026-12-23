@@ -920,9 +920,9 @@ public class JobReportController : ControllerBase
     private void KeepClosedStatus(DmsJobReport row, JobReportRecordDto r)
     {
         if (!_config.GetValue("JobReport:KeepClosedOnOpenPush", true) || r.JobStatus == null) return;
-        var closed = AutoGeniusSync.Services.JobStatusFromRepairBill.ClosedStatus(_config);
+        var closed = AutoGeniusSync.Services.JobStatusFromRepairBill.ClosedStatuses(_config);
         var open = AutoGeniusSync.Services.JobStatusFromRepairBill.OpenStatuses(_config);
-        if (string.Equals(row.JobStatus?.Trim(), closed, StringComparison.OrdinalIgnoreCase)
+        if (closed.Any(c => string.Equals(row.JobStatus?.Trim(), c.Trim(), StringComparison.OrdinalIgnoreCase))
             && open.Any(o => string.Equals(o.Trim(), r.JobStatus.Trim(), StringComparison.OrdinalIgnoreCase)))
         {
             r.JobStatus = null;      // keep stored status

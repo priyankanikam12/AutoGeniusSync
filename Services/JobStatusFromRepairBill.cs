@@ -29,6 +29,10 @@ public static class JobStatusFromRepairBill
 
     public static bool Enabled(IConfiguration c) => c.GetValue("JobReport:CloseFromRepairBill", true);
     public static string ClosedStatus(IConfiguration c) => c["JobReport:ClosedStatus"] ?? "Closed";
+    // every value that means "finished" (Cogxim sends "Close" / "Completed"; we write ClosedStatus)
+    public static string[] ClosedStatuses(IConfiguration c) =>
+        (c.GetSection("JobReport:ClosedStatuses").Get<string[]>() ?? new[] { "Closed", "Close", "Completed" })
+        .Append(ClosedStatus(c)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
     public static string[] OpenStatuses(IConfiguration c) =>
         c.GetSection("JobReport:OpenStatuses").Get<string[]>() is { Length: > 0 } s ? s : new[] { "Open" };
 
@@ -68,6 +72,7 @@ c AS (   -- Tier 2: same dealer + chassis, latest job card on/before the invoice
      AND UPPER(LTRIM(RTRIM(jr.ChassisNo))) = b.Ch
      AND jr.JobDate <= b.InvDate
      AND jr.JobDate >= DATEADD(DAY, -@maxDays, b.InvDate)
+     AND jr.CogximUniqueKey IS NULL      -- a job card WITH a Cogxim id is closed only by its own bill (Tier 1)
     WHERE b.Ch IS NOT NULL AND b.Ch <> ''
       AND NOT EXISTS (SELECT 1 FROM k WHERE k.BillId = b.BillId)
 ),
